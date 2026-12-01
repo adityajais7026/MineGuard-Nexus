@@ -316,8 +316,12 @@ export function CorrectiveActionsPage() {
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Corrective Action Management"
-        description="Track assigned hazard remediations, evidence submissions, independent officer verification (separation of duties), and overdue escalations."
+        title={user?.roles.length === 1 && user.roles[0] === 'worker' ? 'My Assigned Safety Tasks' : 'Corrective Action Management'}
+        description={
+          user?.roles.length === 1 && user.roles[0] === 'worker'
+            ? 'View corrective action tasks assigned specifically to you, update work progress, and submit completion evidence for officer verification.'
+            : 'Track assigned hazard remediations, evidence submissions, independent officer verification (separation of duties), and overdue escalations.'
+        }
         actions={
           <div className="flex flex-wrap gap-2">
             {canVerify && (

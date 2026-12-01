@@ -12,6 +12,10 @@ services:
         value: production
       - key: DEMO_MODE
         value: "false"
+      - key: ENABLE_DEMO_SEED
+        value: "false"
+      - key: ENABLE_DEMO_LOGIN_PANEL
+        value: "false"
       - key: ENABLE_API_DOCS
         value: "false"
       - key: RUN_MIGRATIONS_ON_STARTUP

@@ -230,6 +230,8 @@ def list_incidents(
     )
 
     if ctx.is_worker_only:
+        if mine_id is not None and ctx.user.mine_id is not None and mine_id != ctx.user.mine_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot view incidents of another mine.")
         stmt = stmt.where(Incident.reported_by == ctx.user.id)
     elif "site_supervisor" in ctx.role_codes and len(ctx.role_codes) == 1:
         if mine_id is not None and ctx.user.mine_id is not None and mine_id != ctx.user.mine_id:
@@ -373,20 +375,21 @@ async def create_incident(
         },
     )
 
-    notify_roles = ["safety_officer", "mine_manager"]
+    notify_roles = ["safety_officer", "mine_manager", "site_supervisor"]
     if inc.category in {"environmental_violation", "gas_exposure"}:
         notify_roles.append("environmental_officer")
-    recipients = find_users_by_roles_and_mine(db, notify_roles, inc.mine_id)
-    await notify_users(
-        db,
-        user_ids=recipients,
-        event_type="new_safety_incident",
-        priority="critical" if inc.severity == "critical" else "high",
-        title=f"New Incident Reported: {inc_num}",
-        message=f"{inc.title} (Severity: {inc.severity.upper()})",
-        entity_type="incident",
-        entity_id=str(inc.id),
-    )
+    recipients = [uid for uid in find_users_by_roles_and_mine(db, notify_roles, inc.mine_id) if uid != ctx.user.id]
+    if recipients:
+        await notify_users(
+            db,
+            user_ids=recipients,
+            event_type="new_safety_incident",
+            priority="critical" if inc.severity == "critical" else "high",
+            title=f"New Incident Reported: {inc_num}",
+            message=f"{inc.title} (Severity: {inc.severity.upper()})",
+            entity_type="incident",
+            entity_id=str(inc.id),
+        )
 
     db.commit()
     return _serialize_single_incident(db, _load_incident(db, inc.id))
@@ -600,6 +603,17 @@ async def assign_incident(
         entity_type="incident",
         entity_id=str(inc.id),
     )
+    if inc.reported_by not in {ctx.user.id, assignee.id}:
+        await notify_users(
+            db,
+            user_ids=[inc.reported_by],
+            event_type="incident_updated",
+            priority="medium",
+            title=f"Report Assigned: {inc.incident_number}",
+            message=f"Your reported hazard '{inc.title}' has been assigned to {assignee.full_name}.",
+            entity_type="incident",
+            entity_id=str(inc.id),
+        )
     db.commit()
     return _serialize_single_incident(db, _load_incident(db, inc.id))
 
@@ -633,7 +647,14 @@ async def transition_incident_status(
             detail="Missing permission 'incidents:assign' to mark incident as 'assigned'.",
         )
 
-    if new_status in {"under_review", "investigation", "action_required"} and not (
+    if new_status == "under_review" and not (
+        ctx.has_permission("incidents:investigate")
+        or ctx.has_permission("incidents:assign")
+        or ctx.has_permission("incidents:edit")
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to begin incident review.")
+
+    if new_status in {"investigation", "action_required"} and not (
         ctx.has_permission("incidents:investigate") or ctx.has_permission("incidents:assign")
     ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to advance investigation.")
@@ -698,6 +719,25 @@ async def transition_incident_status(
             entity_type="incident",
             entity_id=str(inc.id),
         )
+    else:
+        status_label = new_status.replace("_", " ").title()
+        update_targets = {inc.reported_by}
+        if inc.assigned_to:
+            update_targets.add(inc.assigned_to)
+        if new_status == "under_review" and inc.severity in {"high", "critical"}:
+            update_targets.update(find_users_by_roles_and_mine(db, ["safety_officer"], inc.mine_id))
+        update_targets.discard(ctx.user.id)
+        if update_targets:
+            await notify_users(
+                db,
+                user_ids=list(update_targets),
+                event_type="incident_updated",
+                priority="high" if inc.severity in {"high", "critical"} else "medium",
+                title=f"Incident Update ({status_label}): {inc.incident_number}",
+                message=payload.notes or f"'{inc.title}' moved to {status_label}.",
+                entity_type="incident",
+                entity_id=str(inc.id),
+            )
 
     db.commit()
     return _serialize_single_incident(db, _load_incident(db, inc.id))

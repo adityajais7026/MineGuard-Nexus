@@ -123,7 +123,7 @@ def list_corrective_actions(
         selectinload(CorrectiveAction.evidence_items).selectinload(CorrectiveActionEvidence.attachment),
     )
 
-    if "site_supervisor" in ctx.role_codes and len(ctx.role_codes) == 1:
+    if ctx.is_worker_only or ("site_supervisor" in ctx.role_codes and len(ctx.role_codes) == 1):
         if mine_id is not None and ctx.user.mine_id is not None and mine_id != ctx.user.mine_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -290,7 +290,11 @@ async def submit_action_progress(
     ca = _load_ca(db, action_id)
     if not ctx.is_super_admin and ctx.user.mine_id is not None and ca.mine_id != ctx.user.mine_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Corrective action belongs to another mine.")
-    if not ctx.is_super_admin and "site_supervisor" in ctx.role_codes and ca.assigned_to != ctx.user.id:
+    if (
+        not ctx.is_super_admin
+        and (ctx.is_worker_only or "site_supervisor" in ctx.role_codes)
+        and ca.assigned_to != ctx.user.id
+    ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only update actions assigned to you.")
     if ca.status in {"verified", "closed"}:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Action is already verified and closed.")
@@ -337,7 +341,12 @@ async def submit_action_progress(
                     )
                 )
         notify_targets = {ca.created_by}
-        notify_targets.update(find_users_by_roles_and_mine(db, ["safety_officer", "mine_manager"], ca.mine_id))
+        notify_roles = ["safety_officer", "mine_manager"]
+        if ca.source_type in {"compliance", "inspection"}:
+            notify_roles.append("compliance_officer")
+        if ca.source_type == "environmental":
+            notify_roles.append("environmental_officer")
+        notify_targets.update(find_users_by_roles_and_mine(db, notify_roles, ca.mine_id))
         notify_targets.discard(ctx.user.id)
         if notify_targets:
             await notify_users(

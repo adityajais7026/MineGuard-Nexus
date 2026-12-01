@@ -63,7 +63,10 @@ def _ensure_attachment_access(db: Session, ctx: CurrentUserContext, att: Attachm
             elif att.entity_type == "corrective_action":
                 ca = db.get(CorrectiveAction, eid)
                 if ca is not None:
-                    if "site_supervisor" in ctx.role_codes and len(ctx.role_codes) == 1 and ca.assigned_to != ctx.user.id:
+                    if (
+                        (ctx.is_worker_only or ("site_supervisor" in ctx.role_codes and len(ctx.role_codes) == 1))
+                        and ca.assigned_to != ctx.user.id
+                    ):
                         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this attachment.")
                     mine_id = ca.mine_id
             elif att.entity_type == "compliance":

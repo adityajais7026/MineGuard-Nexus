@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     API_V1_PREFIX: str = "/api/v1"
     ENVIRONMENT: str = "development"
     DEMO_MODE: bool = False
+    ENABLE_DEMO_SEED: bool = False
+    ENABLE_DEMO_LOGIN_PANEL: bool = False
     ENABLE_API_DOCS: bool = True
     AUTH_RATE_LIMIT_MAX_REQUESTS: int = 40
     AUTH_RATE_LIMIT_WINDOW_SECONDS: int = 60

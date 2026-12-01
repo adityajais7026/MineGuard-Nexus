@@ -55,6 +55,8 @@ cd C:\MineGuard_Nexus\backend
 | --- | --- |
 | `ENVIRONMENT` | `production` |
 | `DEMO_MODE` | `false` |
+| `ENABLE_DEMO_SEED` | `false` *(set `true` only during controlled CLI demo seeding, then revert to `false`)* |
+| `ENABLE_DEMO_LOGIN_PANEL` | `false` *(set `true` only when displaying the email-only role selector on `/login`)* |
 | `ENABLE_API_DOCS` | `false` |
 | `RUN_MIGRATIONS_ON_STARTUP` | `false` *(or `true` only on first deploy of a fresh DB)* |
 | `WEB_CONCURRENCY` | `1` *(preserves in-memory WebSocket hub & rate limiter on single instance)* |
@@ -116,3 +118,9 @@ $env:SMOKE_ADMIN_PASSWORD = Read-Host -Prompt "Super Admin password" -AsSecureSt
   --frontend https://<your-project>.vercel.app
 Remove-Item Env:SMOKE_ADMIN_EMAIL, Env:SMOKE_ADMIN_PASSWORD
 ```
+
+---
+
+## 6. Optional Demonstration Environment Operations
+
+To provision, verify, rotate passwords for, disable, or safely clean up the 3-mine, 7-role demonstration environment without modifying real operational accounts or records, follow [DEMO_OPERATIONS_GUIDE.md](./DEMO_OPERATIONS_GUIDE.md).

@@ -82,6 +82,7 @@ export function InspectionsPage() {
   const qc = useQueryClient();
 
   const isSuperAdmin = user?.roles.includes('super_admin') ?? false;
+  const isSupervisorOnly = (user?.roles.length === 1 && user.roles[0] === 'site_supervisor') ?? false;
   const canCreate = hasPermission('inspections:create');
   const canConduct = hasPermission('inspections:conduct');
   const canCreateCA = hasPermission('corrective_actions:create');
@@ -796,7 +797,7 @@ export function InspectionsPage() {
                     <div className="font-medium text-slate-900">
                       {c.sort_order}. {c.item_text}
                     </div>
-                    {canConduct && selected.status !== 'completed' ? (
+                    {canConduct && (!isSupervisorOnly || selected.inspector_id === user?.id) && selected.status !== 'completed' ? (
                       <input
                         type="text"
                         aria-label={`Remarks for item ${c.sort_order}`}
@@ -813,7 +814,7 @@ export function InspectionsPage() {
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     <StatusBadge value={c.status} />
-                    {canConduct && selected.status !== 'completed' && (
+                    {canConduct && (!isSupervisorOnly || selected.inspector_id === user?.id) && selected.status !== 'completed' && (
                       <>
                         <button
                           type="button"
@@ -863,7 +864,7 @@ export function InspectionsPage() {
           </div>
 
           {/* Findings + Complete Forms */}
-          {canConduct && selected.status !== 'completed' && (
+          {canConduct && (!isSupervisorOnly || selected.inspector_id === user?.id) && selected.status !== 'completed' && (
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               <div className="space-y-2.5 rounded border border-surface-border bg-surface-muted p-3.5">
                 <h3 className="text-xs font-bold uppercase text-navy-950">

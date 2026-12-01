@@ -1,4 +1,4 @@
-"""Automated tests for Phase 10 (DEMO-DHN-001 dataset) & Phase 11 (DEMO_MODE guards & safe cleanup)."""
+"""Automated tests for 3-mine, 7-role demo seeding, verification, password rotation, enable/disable & safe cleanup."""
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -16,7 +16,8 @@ from app.core.database import Base, get_db
 from app.core.seed import (
     DEMO_EMAIL_DOMAIN,
     DEMO_MINE_CODE,
-    cleanup_demo_data,
+    DEMO_MINE_CODES,
+    DEMO_ROLE_DIRECTORY,
     seed_demo_data,
     seed_rbac,
 )
@@ -34,9 +35,12 @@ from app.models import (
     EnvironmentalSensor,
     Incident,
     Inspection,
+    InspectionFinding,
     Mine,
     MineLocation,
+    Notification,
     Permission,
+    RefreshToken,
     Role,
     User,
     UserRole,
@@ -46,7 +50,7 @@ from app.models import (
 
 @pytest.fixture()
 def isolated_seed_env(tmp_path, monkeypatch):
-    db_file = tmp_path / "phase10_11_demo_safety.db"
+    db_file = tmp_path / "demo_platform_safety.db"
     engine = create_engine(
         f"sqlite:///{db_file.as_posix()}",
         connect_args={"check_same_thread": False},
@@ -84,33 +88,42 @@ def isolated_seed_env(tmp_path, monkeypatch):
     app.dependency_overrides[get_db] = _override_get_db
 
     try:
-        yield {"SessionLocal": SessionLocal, "monkeypatch": monkeypatch}
+        yield {"SessionLocal": SessionLocal, "monkeypatch": monkeypatch, "tmp_path": tmp_path}
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
 
 
-def _mock_settings(monkeypatch, environment: str = "development", demo_mode: bool = False):
+def _mock_settings(
+    monkeypatch,
+    environment: str = "development",
+    demo_mode: bool = False,
+    enable_demo_seed: bool = False,
+):
     monkeypatch.setattr(
         seed_mod,
         "get_settings",
-        lambda: SimpleNamespace(ENVIRONMENT=environment, DEMO_MODE=demo_mode),
+        lambda: SimpleNamespace(
+            ENVIRONMENT=environment,
+            DEMO_MODE=demo_mode,
+            ENABLE_DEMO_SEED=enable_demo_seed,
+        ),
     )
 
 
-def test_demo_mode_guards_and_production_block(isolated_seed_env, capsys):
+def test_demo_seed_guards_and_production_block(isolated_seed_env, capsys):
     SessionLocal = isolated_seed_env["SessionLocal"]
     mp = isolated_seed_env["monkeypatch"]
 
-    # 1. Default DEMO_MODE=false blocks seeding without explicit opt-in
-    _mock_settings(mp, environment="development", demo_mode=False)
-    rc = cli.main(["seed"])
+    # 1. Default ENABLE_DEMO_SEED=false & DEMO_MODE=false blocks seeding without explicit opt-in
+    _mock_settings(mp, environment="development", demo_mode=False, enable_demo_seed=False)
+    rc = cli.main(["seed-demo"])
     assert rc == 1
-    assert "DEMO_MODE=false" in capsys.readouterr().err
+    assert "ENABLE_DEMO_SEED=false" in capsys.readouterr().err
 
-    # 2. Production blocks demo seeding even with --confirm-demo-mode when DEMO_MODE=false
-    _mock_settings(mp, environment="production", demo_mode=False)
-    rc_prod = cli.main(["seed", "--confirm-demo-mode"])
+    # 2. Production blocks demo seeding even with --confirm-demo-seed when ENABLE_DEMO_SEED=false
+    _mock_settings(mp, environment="production", demo_mode=False, enable_demo_seed=False)
+    rc_prod = cli.main(["seed-demo", "--confirm-demo-seed"])
     assert rc_prod == 1
     assert "ENVIRONMENT=production" in capsys.readouterr().err
 
@@ -126,83 +139,221 @@ def test_demo_mode_guards_and_production_block(isolated_seed_env, capsys):
         assert db.scalar(select(func.count(User.id))) == 0
 
 
-def test_demo_seed_completeness_idempotency_and_login(isolated_seed_env):
+def test_demo_seed_completeness_idempotency_verify_and_all_seven_logins(isolated_seed_env, capsys):
     SessionLocal = isolated_seed_env["SessionLocal"]
     mp = isolated_seed_env["monkeypatch"]
-    _mock_settings(mp, environment="development", demo_mode=True)
+    _mock_settings(mp, environment="development", enable_demo_seed=True)
 
-    # Step 1: Seed base mine & telemetry WITHOUT demo users first
+    # Step 1: Seed 3 mines, 21 depts, 18 locations, thresholds, sensors, readings, requirements WITHOUT demo users
     with SessionLocal() as db:
         res1 = seed_demo_data(db, include_demo_users=False)
     assert res1["status"] == "seeded"
     assert res1["mine_code"] == DEMO_MINE_CODE
-    assert res1["created"]["mines"] == 1
-    assert res1["created"]["departments"] == 5
-    assert res1["created"]["locations"] == 6
-    assert res1["created"]["thresholds"] == 10
-    assert res1["created"]["sensors"] == 10
-    assert res1["created"]["readings"] == 120
-    assert res1["created"]["compliance_requirements"] == 6
+    assert tuple(res1["mine_codes"]) == DEMO_MINE_CODES
+    assert res1["created"]["mines"] == 3
+    assert res1["created"]["departments"] == 21
+    assert res1["created"]["locations"] == 18
+    assert res1["created"]["thresholds"] == 33
+    assert res1["created"]["sensors"] == 15
+    assert res1["created"]["readings"] == 180
+    assert res1["created"]["compliance_requirements"] == 21
     assert res1["created"]["demo_users"] == 0
 
-    # Step 2: Re-run WITH --demo-users (verifies old already_seeded bug is fixed!)
+    # Step 2: Re-run WITH --demo-users & unique generated Argon2id passwords
     with SessionLocal() as db:
-        res2 = seed_demo_data(db, include_demo_users=True, demo_password="DemoStrong!2026")
+        res2 = seed_demo_data(
+            db,
+            include_demo_users=True,
+            generate_passwords=True,
+            include_demo_superadmin=True,
+        )
     assert res2["status"] == "seeded"
     assert res2["created"]["mines"] == 0
     assert res2["created"]["sensors"] == 0
     assert res2["created"]["readings"] == 0
-    assert res2["created"]["demo_users"] == 6
-    assert res2["created"]["workers"] == 10
-    assert res2["created"]["incidents"] == 24
-    assert res2["created"]["ai_events"] == 16
-    assert res2["created"]["corrective_actions"] == 15
-    assert res2["created"]["compliance_records"] == 6
-    assert res2["created"]["inspections"] == 6
-    assert res2["created"]["notifications"] == 6
+    assert res2["created"]["demo_users"] == 7
+    assert res2["created"]["workers"] == 18
+    assert res2["created"]["incidents"] == 32
+    assert res2["created"]["worker_hazard_reports"] == 16
+    assert res2["created"]["ai_events"] == 26
+    assert res2["created"]["corrective_actions"] == 24
+    assert res2["created"]["compliance_records"] == 25
+    assert res2["created"]["inspections"] == 16
+    assert res2["created"]["inspection_findings"] == 22
+    assert res2["created"]["notifications"] == 42
+    assert res2["created"]["audit_logs"] == 56
 
-    # Step 3: Third run is 100% idempotent (zero new rows)
+    creds = res2["provisioned_credentials"]
+    assert len(creds) == 7
+    passwords = [info["password"] for info in creds.values()]
+    assert len(set(passwords)) == 7  # Every single role received a distinct strong random password
+
+    # Step 3: Third run is 100% idempotent (zero new rows, zero duplicate records)
     with SessionLocal() as db:
-        res3 = seed_demo_data(db, include_demo_users=True, demo_password="DemoStrong!2026")
+        res3 = seed_demo_data(db, include_demo_users=True, generate_passwords=True)
     assert res3["status"] == "already_seeded"
     assert all(v == 0 for v in res3["created"].values())
 
-    # Verify data quality, is_demo flags, separation of duties, and zero global thresholds created
+    # Step 4: CLI verify-demo succeeds with zero deficits and all 7 accounts verified
+    assert cli.main(["verify-demo"]) == 0
+    verify_out = json.loads(capsys.readouterr().out)
+    assert verify_out["verified"] is True
+    assert verify_out["deficits"] == {}
+    assert len(verify_out["accounts"]) == 7
+    assert all(a["present"] for a in verify_out["accounts"])
+
+    # Step 5: Verify data integrity, is_demo flags, separation of duties, and zero global thresholds created
     with SessionLocal() as db:
         assert db.scalar(select(func.count(AlertThreshold.id)).where(AlertThreshold.mine_id.is_(None))) == 0
         assert all(m.is_demo for m in db.scalars(select(Mine)).all())
         assert all(w.is_demo for w in db.scalars(select(Worker)).all())
         assert all(i.is_demo for i in db.scalars(select(Incident)).all())
         assert all(e.is_demo for e in db.scalars(select(AIDetectionEvent)).all())
+        assert all(e.source_type == "demo_simulation" for e in db.scalars(select(AIDetectionEvent)).all())
         assert all(r.is_simulated for r in db.scalars(select(EnvironmentalReading)).all())
+
+        # Offline sensors present for realistic telemetry status demonstration
+        offline_sensors = db.scalar(
+            select(func.count(EnvironmentalSensor.id)).where(EnvironmentalSensor.status == "offline")
+        )
+        assert offline_sensors == 2
 
         # Separation of duties preserved in verified demo CAs
         verified_cas = db.scalars(select(CorrectiveAction).where(CorrectiveAction.verified_by.is_not(None))).all()
-        assert len(verified_cas) >= 4
+        assert len(verified_cas) >= 3
         assert all(ca.verified_by != ca.assigned_to for ca in verified_cas)
 
-        # Every operational demo user belongs to DEMO-DHN-001 with a matching department
+        # Operational demo users belong to DEMO-DHN-001 with matching department; super_admin is platform-wide
         demo_mine = db.scalar(select(Mine).where(Mine.code == DEMO_MINE_CODE))
         for u in db.scalars(select(User)).all():
             assert u.email.endswith(f"@{DEMO_EMAIL_DOMAIN}")
-            assert u.mine_id == demo_mine.id
-            assert u.department_id is not None
+            if u.email == f"admin@{DEMO_EMAIL_DOMAIN}":
+                assert u.mine_id is None
+            else:
+                assert u.mine_id == demo_mine.id
+                assert u.department_id is not None
 
-    # Verify demo user passes Pydantic EmailStr login endpoint
+    # Step 6: Verify ALL 7 @mineguard.demo accounts pass Pydantic EmailStr login endpoint
     with TestClient(app) as client:
-        login = client.post(
-            "/api/v1/auth/login",
-            json={"email": f"safety@{DEMO_EMAIL_DOMAIN}", "password": "DemoStrong!2026"},
+        for entry in DEMO_ROLE_DIRECTORY:
+            role_code = entry["role"]
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"email": entry["email"], "password": creds[role_code]["password"]},
+            )
+            assert login.status_code == 200, f"Login failed for {entry['email']}: {login.text}"
+            assert login.json()["user"]["roles"] == [role_code]
+
+
+def test_rotate_passwords_and_disable_enable_demo_users(isolated_seed_env, capsys):
+    SessionLocal = isolated_seed_env["SessionLocal"]
+    mp = isolated_seed_env["monkeypatch"]
+    tmp_path = isolated_seed_env["tmp_path"]
+    _mock_settings(mp, environment="development", enable_demo_seed=True)
+
+    # Create a real non-demo user to confirm demo rotation/disable never touches real accounts
+    with SessionLocal() as db:
+        roles = seed_rbac(db)
+        real_admin = User(
+            email="real.admin@coalcorp.in",
+            password_hash=hash_password("RealAdminPass!2026"),
+            full_name="Real Platform Admin",
+            employee_code="REAL-ADM-001",
+            status="active",
+            is_verified=True,
         )
-        assert login.status_code == 200
-        assert login.json()["user"]["roles"] == ["safety_officer"]
+        db.add(real_admin)
+        db.flush()
+        db.add(UserRole(user_id=real_admin.id, role_id=roles["super_admin"].id))
+        db.commit()
+
+    # Seed demo users with generated passwords
+    with SessionLocal() as db:
+        seed_res = seed_demo_data(db, include_demo_users=True, generate_passwords=True)
+    old_creds = seed_res["provisioned_credentials"]
+
+    # Log in as demo safety officer to create an active refresh token
+    with TestClient(app) as client:
+        r_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": f"safety@{DEMO_EMAIL_DOMAIN}", "password": old_creds["safety_officer"]["password"]},
+        )
+        assert r_login.status_code == 200
+
+    # Rotate all demo passwords via CLI and write credentials file
+    creds_file = tmp_path / "rotated_demo_creds.txt"
+    assert cli.main(["rotate-demo-passwords", "--credentials-out", str(creds_file)]) == 0
+    assert creds_file.exists()
+    out_text = capsys.readouterr().out
+    assert "Rotated 7 demo passwords" in out_text
+
+    # Parse rotated credentials file
+    new_creds = {}
+    for line in creds_file.read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.startswith("#"):
+            role_code, email, pwd = [p.strip() for p in line.split("|")]
+            new_creds[role_code] = {"email": email, "password": pwd}
+    assert len(new_creds) == 7
+    assert new_creds["safety_officer"]["password"] != old_creds["safety_officer"]["password"]
+
+    # Active refresh tokens for demo users must be revoked
+    with SessionLocal() as db:
+        safety_user = db.scalar(select(User).where(User.email == f"safety@{DEMO_EMAIL_DOMAIN}"))
+        unrevoked = db.scalar(
+            select(func.count(RefreshToken.id)).where(
+                RefreshToken.user_id == safety_user.id,
+                RefreshToken.is_revoked.is_(False),
+            )
+        )
+        assert unrevoked == 0
+
+    with TestClient(app) as client:
+        # Old password rejected, new password works
+        assert client.post(
+            "/api/v1/auth/login",
+            json={"email": f"safety@{DEMO_EMAIL_DOMAIN}", "password": old_creds["safety_officer"]["password"]},
+        ).status_code == 401
+        assert client.post(
+            "/api/v1/auth/login",
+            json={"email": f"safety@{DEMO_EMAIL_DOMAIN}", "password": new_creds["safety_officer"]["password"]},
+        ).status_code == 200
+
+        # Disable demo users via CLI -> demo login blocked (403), real admin unaffected (200)
+        assert cli.main(["disable-demo-users"]) == 0
+        disable_out = json.loads(capsys.readouterr().out)
+        assert disable_out["status"] == "inactive"
+        assert disable_out["count"] == 7
+
+        assert client.post(
+            "/api/v1/auth/login",
+            json={"email": f"safety@{DEMO_EMAIL_DOMAIN}", "password": new_creds["safety_officer"]["password"]},
+        ).status_code == 403
+        assert client.post(
+            "/api/v1/auth/login",
+            json={"email": "real.admin@coalcorp.in", "password": "RealAdminPass!2026"},
+        ).status_code == 200
+
+        # Re-enable demo users via CLI -> demo login succeeds again
+        assert cli.main(["enable-demo-users"]) == 0
+        enable_out = json.loads(capsys.readouterr().out)
+        assert enable_out["status"] == "active"
+        assert enable_out["count"] == 7
+
+        assert client.post(
+            "/api/v1/auth/login",
+            json={"email": f"safety@{DEMO_EMAIL_DOMAIN}", "password": new_creds["safety_officer"]["password"]},
+        ).status_code == 200
+
+    with SessionLocal() as db:
+        audit_actions = set(db.scalars(select(AuditLog.action)).all())
+        assert {"demo_passwords_rotated", "demo_users_disabled", "demo_users_enabled"}.issubset(audit_actions)
 
 
 def test_cleanup_demo_removes_only_demo_and_preserves_real_operational_data(
     isolated_seed_env, monkeypatch, capsys
 ):
     SessionLocal = isolated_seed_env["SessionLocal"]
-    _mock_settings(monkeypatch, environment="development", demo_mode=True)
+    _mock_settings(monkeypatch, environment="development", enable_demo_seed=True)
 
     # 1. Seed real Super Admin + real operational mine and full operational records
     with SessionLocal() as db:
@@ -345,15 +496,16 @@ def test_cleanup_demo_removes_only_demo_and_preserves_real_operational_data(
         ])
         db.commit()
 
-    # 2. Seed full demo dataset INCLUDING separate demo superadmin
+    # 2. Seed full 3-mine, 7-role demo dataset
     with SessionLocal() as db:
         seed_res = seed_demo_data(
             db,
             include_demo_users=True,
-            demo_password="DemoStrong!2026",
+            generate_passwords=True,
             include_demo_superadmin=True,
         )
     assert seed_res["created"]["demo_users"] == 7
+    assert seed_res["created"]["mines"] == 3
 
     # 3. CLI cleanup-demo refuses without --yes or --dry-run
     assert cli.main(["cleanup-demo"]) == 1
@@ -363,21 +515,22 @@ def test_cleanup_demo_removes_only_demo_and_preserves_real_operational_data(
     assert cli.main(["cleanup-demo", "--dry-run"]) == 0
     dry_out = json.loads(capsys.readouterr().out)
     assert dry_out["dry_run"] is True
-    assert dry_out["counts"]["mines"] == 1
+    assert dry_out["counts"]["mines"] == 3
     assert dry_out["counts"]["demo_users"] == 7
-    assert dry_out["counts"]["incidents"] == 24
-    assert dry_out["counts"]["ai_events"] == 16
-    assert dry_out["counts"]["corrective_actions"] == 15
-    assert dry_out["counts"]["environmental_readings"] == 120
+    assert dry_out["counts"]["incidents"] == 32
+    assert dry_out["counts"]["ai_events"] == 26
+    assert dry_out["counts"]["corrective_actions"] == 24
+    assert dry_out["counts"]["environmental_readings"] == 180
+    assert dry_out["counts"]["notifications"] == 42
 
     with SessionLocal() as db:
-        assert db.scalar(select(func.count(Mine.id))) == 2  # still untouched after dry-run
+        assert db.scalar(select(func.count(Mine.id))) == 4  # 1 real + 3 demo still untouched
 
     # 5. Execute actual cleanup-demo --yes
     assert cli.main(["cleanup-demo", "--yes"]) == 0
     clean_out = json.loads(capsys.readouterr().out)
     assert clean_out["dry_run"] is False
-    assert clean_out["counts"]["mines"] == 1
+    assert clean_out["counts"]["mines"] == 3
     assert clean_out["counts"]["demo_users"] == 7
 
     # 6. Verify ZERO demo data remains AND 100% of real data + real Super Admin survived untouched!
@@ -398,9 +551,11 @@ def test_cleanup_demo_removes_only_demo_and_preserves_real_operational_data(
         assert db.scalar(select(func.count(ComplianceRequirement.id))) == 1
         assert db.scalar(select(func.count(ComplianceRecord.id))) == 1
         assert db.scalar(select(func.count(Inspection.id))) == 1
+        assert db.scalar(select(func.count(InspectionFinding.id))) == 0
         assert db.scalar(select(func.count(EnvironmentalSensor.id))) == 1
         assert db.scalar(select(func.count(EnvironmentalReading.id))) == 1
         assert db.scalar(select(func.count(AlertThreshold.id))) == 1  # global threshold preserved!
+        assert db.scalar(select(func.count(Notification.id))) == 0
 
         # Immutable audit trail preserved and recorded cleanup
         audit_actions = set(db.scalars(select(AuditLog.action)).all())

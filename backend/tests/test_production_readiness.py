@@ -55,6 +55,8 @@ def test_backend_docker_and_render_manifests_are_hardened():
     assert "value: production" in render_yaml
     assert 'value: "false"' in render_yaml
     assert "DEMO_MODE" in render_yaml
+    assert "ENABLE_DEMO_SEED" in render_yaml
+    assert "ENABLE_DEMO_LOGIN_PANEL" in render_yaml
     assert "ENABLE_API_DOCS" in render_yaml
 
 
@@ -82,6 +84,8 @@ def test_vercel_config_and_env_examples_complete_without_secrets():
         "JWT_SECRET_KEY",
         "ENVIRONMENT",
         "DEMO_MODE",
+        "ENABLE_DEMO_SEED",
+        "ENABLE_DEMO_LOGIN_PANEL",
         "ENABLE_API_DOCS",
         "FRONTEND_URL",
         "ALLOWED_ORIGINS",
@@ -132,6 +136,7 @@ def test_gitignore_and_docs_github_hygiene():
     for md_path in (
         REPO_ROOT / "README.md",
         REPO_ROOT / "DEPLOYMENT_GUIDE.md",
+        REPO_ROOT / "DEMO_OPERATIONS_GUIDE.md",
         REPO_ROOT / "DEVELOPMENT_STATUS.md",
         BACKEND_DIR / "weights" / "README.md",
     ):

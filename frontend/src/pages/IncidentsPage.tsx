@@ -238,7 +238,8 @@ export function IncidentsPage() {
     const allowed = ALLOWED_TRANSITIONS[selected.status] ?? [];
     return allowed.filter((st) => {
       if (st === 'assigned') return canAssign;
-      if (st === 'under_review' || st === 'investigation' || st === 'action_required') {
+      if (st === 'under_review') return canInvestigate || canAssign || canEdit;
+      if (st === 'investigation' || st === 'action_required') {
         return canInvestigate || canAssign;
       }
       if (st === 'pending_verification') return canEdit || canSubmitEvidence;

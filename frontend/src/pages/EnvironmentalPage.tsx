@@ -63,9 +63,12 @@ interface SensorRow {
   data_source: string;
   status: string;
   is_demo: boolean;
+  latest_reading_id?: string | null;
   latest_value: number | null;
   latest_alert_level: string;
   latest_is_simulated: boolean;
+  latest_notes?: string | null;
+  latest_acknowledged?: boolean;
   last_reading_at: string | null;
 }
 
@@ -127,6 +130,9 @@ export function EnvironmentalPage() {
   const isSuperAdmin = user?.roles.includes('super_admin') ?? false;
   const canIngest = hasPermission('environmental:ingest');
   const canManageThresholds = hasPermission('environmental:manage_thresholds');
+  const canAcknowledge =
+    isSuperAdmin || canIngest || canManageThresholds || hasPermission('environmental:reports');
+  const canCreateIncident = hasPermission('incidents:create');
   const canCreateCA = hasPermission('corrective_actions:create');
   const canConfigureMines = hasPermission('admin:mines');
 
@@ -177,6 +183,13 @@ export function EnvironmentalPage() {
   const [caAssigneeId, setCaAssigneeId] = useState('');
   const [caPriority, setCaPriority] = useState('urgent');
   const [caDueDate, setCaDueDate] = useState(defaultDueDateInput());
+
+  // Breach -> Environmental Incident escalation modal/panel
+  const [incSensor, setIncSensor] = useState<SensorRow | null>(null);
+  const [incTitle, setIncTitle] = useState('');
+  const [incDesc, setIncDesc] = useState('');
+  const [incCategory, setIncCategory] = useState<'environmental_violation' | 'gas_exposure'>('environmental_violation');
+  const [incSeverity, setIncSeverity] = useState<'high' | 'critical' | 'medium'>('critical');
 
   // Banners
   const [error, setError] = useState<string | null>(null);
@@ -425,6 +438,53 @@ export function EnvironmentalPage() {
     },
   });
 
+  const acknowledgeMut = useMutation({
+    mutationFn: async ({ readingId, sensorCode }: { readingId: string; sensorCode: string }) => {
+      const res = await api.post<{ id: string; acknowledged: boolean }>(
+        `/environmental/readings/${readingId}/acknowledge`,
+        { notes: `Alert acknowledged by ${user?.full_name || 'Environmental Officer'} on ${sensorCode}.` }
+      );
+      return { ...res.data, sensorCode };
+    },
+    onSuccess: (res) => {
+      flashSuccess(`Environmental alert on ${res.sensorCode} acknowledged and logged in audit trail.`);
+      void qc.invalidateQueries({ queryKey: ['env-sensors'] });
+      void qc.invalidateQueries({ queryKey: ['env-readings'] });
+      void qc.invalidateQueries({ queryKey: ['dashboard-overview'] });
+    },
+    onError: (err) => {
+      setNotice(null);
+      setError(extractErrorMessage(err));
+    },
+  });
+
+  const createEnvIncidentMut = useMutation({
+    mutationFn: async () => {
+      if (!incSensor) throw new Error('No sensor selected.');
+      return (
+        await api.post<{ incident_number: string }>('/incidents', {
+          title: incTitle.trim(),
+          description: incDesc.trim(),
+          category: incCategory,
+          severity: incSeverity,
+          priority: incSeverity === 'critical' ? 'urgent' : 'high',
+          mine_id: incSensor.mine_id,
+          location_id: incSensor.location_id || null,
+        })
+      ).data;
+    },
+    onSuccess: (created) => {
+      setIncSensor(null);
+      flashSuccess(`Environmental Incident ${created.incident_number} created and routed to safety/mine leadership.`);
+      void qc.invalidateQueries({ queryKey: ['incidents'] });
+      void qc.invalidateQueries({ queryKey: ['dashboard-overview'] });
+    },
+    onError: (err) => {
+      setNotice(null);
+      setError(extractErrorMessage(err));
+    },
+  });
+
   const openEditThreshold = (t: ThresholdRow) => {
     setShowAddThreshold(false);
     setEditingThreshold(t);
@@ -437,6 +497,7 @@ export function EnvironmentalPage() {
   };
 
   const openEscalationCA = (s: SensorRow) => {
+    setIncSensor(null);
     setCaSensor(s);
     setCaTitle(
       `Environmental Alert Remediation: ${PARAM_LABEL_MAP[s.parameter_type] || s.parameter_type} (${s.sensor_code})`.slice(0, 200)
@@ -446,6 +507,20 @@ export function EnvironmentalPage() {
     );
     setCaPriority(s.latest_alert_level === 'critical' ? 'urgent' : 'high');
     setCaDueDate(defaultDueDateInput());
+  };
+
+  const openEscalationIncident = (s: SensorRow) => {
+    setCaSensor(null);
+    setIncSensor(s);
+    const isGas = ['methane', 'co', 'carbon_monoxide', 'co2', 'oxygen'].includes(s.parameter_type);
+    setIncCategory(isGas ? 'gas_exposure' : 'environmental_violation');
+    setIncSeverity(s.latest_alert_level === 'critical' ? 'critical' : 'high');
+    setIncTitle(
+      `${s.latest_alert_level.toUpperCase()} ${PARAM_LABEL_MAP[s.parameter_type] || s.parameter_type} Breach (${s.sensor_code})`.slice(0, 200)
+    );
+    setIncDesc(
+      `Sensor ${s.sensor_code} (${s.name}) at ${s.location_name || s.mine_name || 'Mine Portal'} recorded ${s.latest_value ?? 'N/A'} ${s.unit}, exceeding statutory ${s.latest_alert_level} limits. Immediate field investigation and mitigation required.`
+    );
   };
 
   const chartData = readings.map((r) => ({
@@ -910,6 +985,104 @@ export function EnvironmentalPage() {
         </section>
       )}
 
+      {/* Breach -> Environmental Incident Escalation Panel */}
+      {incSensor && canCreateIncident && (
+        <section className="gov-card border-l-4 border-l-industrial-orange p-5">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-bold text-navy-950">
+                Create Environmental / Gas Incident ({incSensor.sensor_code})
+              </h2>
+              <p className="text-xs text-slate-600">
+                Reading: {incSensor.latest_value} {incSensor.unit} ({incSensor.latest_alert_level.toUpperCase()})
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIncSensor(null)}
+              className="gov-btn-secondary text-xs"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" /> Close
+            </button>
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              createEnvIncidentMut.mutate();
+            }}
+            className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2"
+          >
+            <div className="sm:col-span-2">
+              <label htmlFor="env-inc-title" className="gov-label">
+                Incident Title *
+              </label>
+              <input
+                id="env-inc-title"
+                required
+                minLength={4}
+                maxLength={200}
+                value={incTitle}
+                onChange={(e) => setIncTitle(e.target.value)}
+                className="gov-input"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label htmlFor="env-inc-desc" className="gov-label">
+                Violation &amp; Mitigation Details *
+              </label>
+              <textarea
+                id="env-inc-desc"
+                required
+                minLength={10}
+                rows={2}
+                value={incDesc}
+                onChange={(e) => setIncDesc(e.target.value)}
+                className="gov-input"
+              />
+            </div>
+            <div>
+              <label htmlFor="env-inc-cat" className="gov-label">
+                Category
+              </label>
+              <select
+                id="env-inc-cat"
+                value={incCategory}
+                onChange={(e) =>
+                  setIncCategory(e.target.value as 'environmental_violation' | 'gas_exposure')
+                }
+                className="gov-input"
+              >
+                <option value="gas_exposure">Gas Exposure / Methane Risk</option>
+                <option value="environmental_violation">Environmental Violation</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="env-inc-sev" className="gov-label">
+                Severity
+              </label>
+              <select
+                id="env-inc-sev"
+                value={incSeverity}
+                onChange={(e) => setIncSeverity(e.target.value as 'medium' | 'high' | 'critical')}
+                className="gov-input"
+              >
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="critical">Critical</option>
+              </select>
+            </div>
+            <div className="flex justify-end gap-2 sm:col-span-2">
+              <button type="button" onClick={() => setIncSensor(null)} className="gov-btn-secondary">
+                Cancel
+              </button>
+              <button type="submit" disabled={createEnvIncidentMut.isPending} className="gov-btn-accent">
+                {createEnvIncidentMut.isPending ? 'Creating...' : 'Create Environmental Incident'}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
       {/* Sensor Cards */}
       <section aria-label="Registered environmental sensors">
         {loadingSensors ? (
@@ -977,16 +1150,51 @@ export function EnvironmentalPage() {
                     </div>
                   </button>
 
-                  {isAlerting && canCreateCA && (
-                    <div className="mt-3 border-t border-surface-border pt-2.5">
-                      <button
-                        type="button"
-                        onClick={() => openEscalationCA(s)}
-                        className="gov-btn-accent w-full justify-center py-1 text-[11px]"
-                      >
-                        <ClipboardList className="h-3.5 w-3.5" aria-hidden="true" />
-                        Assign Remediation CA
-                      </button>
+                  {isAlerting && (canAcknowledge || canCreateIncident || canCreateCA) && (
+                    <div className="mt-3 space-y-1.5 border-t border-surface-border pt-2.5">
+                      {canAcknowledge && s.latest_reading_id && (
+                        s.latest_acknowledged ? (
+                          <div className="flex items-center justify-center gap-1 rounded border border-emerald-300 bg-emerald-50 py-1 text-[11px] font-semibold text-status-compliant">
+                            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            Alert Acknowledged
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={acknowledgeMut.isPending}
+                            onClick={() =>
+                              acknowledgeMut.mutate({
+                                readingId: s.latest_reading_id as string,
+                                sensorCode: s.sensor_code,
+                              })
+                            }
+                            className="gov-btn-secondary w-full justify-center py-1 text-[11px]"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            Acknowledge Alert
+                          </button>
+                        )
+                      )}
+                      {canCreateIncident && (
+                        <button
+                          type="button"
+                          onClick={() => openEscalationIncident(s)}
+                          className="gov-btn-primary w-full justify-center py-1 text-[11px]"
+                        >
+                          <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                          Create Env Incident
+                        </button>
+                      )}
+                      {canCreateCA && (
+                        <button
+                          type="button"
+                          onClick={() => openEscalationCA(s)}
+                          className="gov-btn-accent w-full justify-center py-1 text-[11px]"
+                        >
+                          <ClipboardList className="h-3.5 w-3.5" aria-hidden="true" />
+                          Assign Remediation CA
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

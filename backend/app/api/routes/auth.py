@@ -19,7 +19,7 @@ from app.core.security import (
     validate_password_strength,
     verify_password,
 )
-from app.core.seed import seed_rbac
+from app.core.seed import DEMO_ROLE_DIRECTORY, seed_rbac
 from app.models import Department, Mine, RefreshToken, Role, User, UserRole, Worker
 from app.schemas.auth import (
     LoginRequest,
@@ -360,4 +360,40 @@ def list_public_mines(db: Session = Depends(get_db)):
     return {
         "mines": [{"id": str(m.id), "code": m.code, "name": m.name} for m in mines],
         "departments": [{"id": str(d.id), "mine_id": str(d.mine_id), "code": d.code, "name": d.name} for d in depts],
+    }
+
+
+@router.get("/demo-config")
+def get_demo_login_config(db: Session = Depends(get_db)):
+    """Controlled demo role selector metadata (NEVER exposes passwords or secrets)."""
+    settings = get_settings()
+    if not settings.ENABLE_DEMO_LOGIN_PANEL:
+        return {"enabled": False, "label": None, "accounts": []}
+
+    emails = [entry["email"] for entry in DEMO_ROLE_DIRECTORY]
+    existing_users = {
+        u.email: u
+        for u in db.scalars(select(User).where(User.email.in_(emails))).all()
+    }
+    accounts = []
+    for entry in DEMO_ROLE_DIRECTORY:
+        user_row = existing_users.get(entry["email"])
+        if user_row is None or user_row.status != "active":
+            continue
+        accounts.append(
+            {
+                "role": entry["role"],
+                "label": entry["label"],
+                "email": entry["email"],
+                "scope": entry["scope"],
+            }
+        )
+    return {
+        "enabled": True,
+        "label": "DEMO ENVIRONMENT",
+        "credential_notice": (
+            "Select a demonstration role to autofill its email address. "
+            "Unique Argon2id passwords are provisioned separately via the secure CLI handover procedure."
+        ),
+        "accounts": accounts,
     }

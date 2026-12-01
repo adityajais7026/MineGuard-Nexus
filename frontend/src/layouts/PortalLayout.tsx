@@ -379,7 +379,8 @@ export function PortalLayout() {
         <div className="flex flex-wrap items-center justify-between gap-2 bg-navy-900 px-4 py-1 text-[11px] text-slate-200">
           <span>MineGuard Nexus — Intelligence. Accountability. Safer Mining.</span>
           <span className="flex items-center gap-2 text-slate-300">
-            {(user?.email?.endsWith('@demo.mineguard.example.com') ||
+            {(user?.email?.endsWith('@mineguard.demo') ||
+              user?.email?.endsWith('@demo.mineguard.example.com') ||
               user?.mine_name?.includes('[DEMO]') ||
               user?.employee_code?.startsWith('DEMO-EMP-')) && (
               <span className="rounded border border-amber-400/70 bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-200">

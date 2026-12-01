@@ -112,6 +112,18 @@ def _serialize_inspection(insp: Inspection, ca_by_id: Optional[dict[uuid.UUID, C
     }
 
 
+def _ensure_inspection_conduct_scope(ctx: CurrentUserContext, insp: Inspection) -> None:
+    if ctx.is_super_admin:
+        return
+    if ctx.user.mine_id is not None and insp.mine_id != ctx.user.mine_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inspection belongs to another mine.")
+    if "site_supervisor" in ctx.role_codes and len(ctx.role_codes) == 1 and insp.inspector_id != ctx.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Site supervisors can only conduct inspections assigned to them.",
+        )
+
+
 def _load_inspection(db: Session, inspection_id: uuid.UUID) -> Inspection:
     insp = db.scalar(
         select(Inspection)
@@ -269,8 +281,7 @@ def update_checklist_item(
     insp = db.get(Inspection, item.inspection_id)
     if insp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Parent inspection not found.")
-    if not ctx.is_super_admin and ctx.user.mine_id is not None and insp.mine_id != ctx.user.mine_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inspection belongs to another mine.")
+    _ensure_inspection_conduct_scope(ctx, insp)
     if insp.status == "completed":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Completed inspections cannot be modified.")
 
@@ -291,8 +302,7 @@ async def add_inspection_finding(
     db: Session = Depends(get_db),
 ):
     insp = _load_inspection(db, inspection_id)
-    if not ctx.is_super_admin and ctx.user.mine_id is not None and insp.mine_id != ctx.user.mine_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inspection belongs to another mine.")
+    _ensure_inspection_conduct_scope(ctx, insp)
     if insp.status == "completed":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot add findings to a completed inspection.")
 
@@ -389,8 +399,7 @@ async def complete_inspection(
     db: Session = Depends(get_db),
 ):
     insp = _load_inspection(db, inspection_id)
-    if not ctx.is_super_admin and ctx.user.mine_id is not None and insp.mine_id != ctx.user.mine_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inspection belongs to another mine.")
+    _ensure_inspection_conduct_scope(ctx, insp)
     if insp.status == "completed":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Inspection is already completed.")
 
@@ -408,7 +417,7 @@ async def complete_inspection(
         new_state={"overall_result": insp.overall_result},
     )
 
-    notify_roles = ["mine_manager"]
+    notify_roles = ["mine_manager", "compliance_officer"]
     if payload.overall_result in {"violations_found", "critical_halt"}:
         notify_roles.append("safety_officer")
     recipients = [uid for uid in find_users_by_roles_and_mine(db, notify_roles, insp.mine_id) if uid != ctx.user.id]

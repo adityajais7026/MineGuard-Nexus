@@ -11,6 +11,7 @@ from app.api.deps import CurrentUserContext, require_permissions
 from app.core.database import get_db
 from app.models import AlertThreshold, EnvironmentalReading, EnvironmentalSensor, Mine, MineLocation
 from app.schemas.operations import (
+    EnvironmentalAlertAcknowledgeRequest,
     EnvironmentalSensorCreate,
     EnvironmentalSensorUpdate,
     SensorReadingIngest,
@@ -113,9 +114,12 @@ def _serialize_sensor(s: EnvironmentalSensor, latest: Optional[EnvironmentalRead
         "data_source": s.data_source,
         "status": s.status,
         "is_demo": s.is_demo,
+        "latest_reading_id": str(latest.id) if latest else None,
         "latest_value": latest.value if latest else None,
         "latest_alert_level": latest.alert_level if latest else "normal",
         "latest_is_simulated": latest.is_simulated if latest else (s.data_source == "simulated"),
+        "latest_notes": latest.notes if latest else None,
+        "latest_acknowledged": bool(latest and latest.notes and "[ACKNOWLEDGED" in latest.notes),
         "last_reading_at": latest.recorded_at.isoformat() if latest else None,
     }
 
@@ -561,6 +565,90 @@ async def ingest_reading(
         "alert_level": reading.alert_level,
         "is_simulated": reading.is_simulated,
         "recorded_at": reading.recorded_at.isoformat(),
+    }
+
+
+@router.post("/readings/{reading_id}/acknowledge")
+async def acknowledge_environmental_alert(
+    reading_id: uuid.UUID,
+    payload: EnvironmentalAlertAcknowledgeRequest,
+    ctx: CurrentUserContext = Depends(require_permissions("environmental:view")),
+    db: Session = Depends(get_db),
+):
+    """Acknowledge a warning or critical environmental reading with full audit logging."""
+    if not (
+        ctx.is_super_admin
+        or ctx.has_permission("environmental:ingest")
+        or ctx.has_permission("environmental:manage_thresholds")
+        or ctx.has_permission("environmental:reports")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions to acknowledge environmental alerts.",
+        )
+
+    reading = db.get(EnvironmentalReading, reading_id)
+    if reading is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Environmental reading not found.")
+    if not ctx.is_super_admin and ctx.user.mine_id is not None and reading.mine_id != ctx.user.mine_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot acknowledge environmental alerts belonging to another mine.",
+        )
+    if reading.alert_level not in {"warning", "critical"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only warning or critical environmental readings can be acknowledged.",
+        )
+
+    sensor = db.get(EnvironmentalSensor, reading.sensor_id)
+    now = datetime.now(timezone.utc)
+    note_body = payload.notes.strip() if payload.notes else "Alert reviewed and field response initiated."
+    ack_stamp = f"[ACKNOWLEDGED by {ctx.user.full_name} at {now.strftime('%Y-%m-%d %H:%M UTC')}] {note_body}"
+    reading.notes = f"{reading.notes}\n{ack_stamp}".strip() if reading.notes else ack_stamp
+
+    record_audit_log(
+        db,
+        user_id=ctx.user.id,
+        action="environmental_alert_acknowledged",
+        entity_type="environmental_reading",
+        entity_id=str(reading.id),
+        new_state={
+            "sensor_id": str(reading.sensor_id),
+            "sensor_code": sensor.sensor_code if sensor else None,
+            "parameter_type": reading.parameter_type,
+            "value": reading.value,
+            "alert_level": reading.alert_level,
+            "notes": note_body,
+        },
+    )
+
+    recipients = [
+        uid
+        for uid in find_users_by_roles_and_mine(db, ["mine_manager", "safety_officer"], reading.mine_id)
+        if uid != ctx.user.id
+    ]
+    if recipients:
+        await notify_users(
+            db,
+            user_ids=recipients,
+            event_type="environmental_alert_acknowledged",
+            priority="medium",
+            title=f"Env Alert Acknowledged: {sensor.sensor_code if sensor else reading.parameter_type.upper()}",
+            message=f"{ctx.user.full_name} acknowledged {reading.alert_level.upper()} {reading.parameter_type} reading ({reading.value} {reading.unit}): {note_body}",
+            entity_type="environmental_sensor",
+            entity_id=str(reading.sensor_id),
+        )
+
+    db.commit()
+    return {
+        "id": str(reading.id),
+        "sensor_id": str(reading.sensor_id),
+        "alert_level": reading.alert_level,
+        "acknowledged": True,
+        "acknowledged_by": ctx.user.full_name,
+        "acknowledged_at": now.isoformat(),
+        "notes": reading.notes,
     }
 
 

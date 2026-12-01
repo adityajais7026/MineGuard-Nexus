@@ -339,6 +339,10 @@ class SensorReadingIngest(BaseModel):
     notes: Optional[str] = None
 
 
+class EnvironmentalAlertAcknowledgeRequest(BaseModel):
+    notes: Optional[str] = Field(default=None, max_length=1000)
+
+
 class AIDetectionReviewRequest(BaseModel):
     review_status: str = Field(..., pattern="^(confirmed_violation|dismissed|verified_safe)$")
     review_notes: Optional[str] = None
