@@ -208,3 +208,7 @@ Copyright © 2026 MineGuard Nexus. All rights reserved. No permission is granted
 - Open-source runtime dependencies declared in `backend/requirements.txt`, `backend/requirements-prod.txt`, and `frontend/package.json` remain governed by their respective upstream licenses.
 - AI model binary weights (`*.onnx`, `*.pt`, `*.pth`, `*.safetensors`) are excluded from this repository. Any optional third-party pretrained weights or optional packages (such as Ultralytics YOLOv8 / `ultralytics`, licensed under **GNU AGPL-3.0** unless covered by an Ultralytics Enterprise license) must be provisioned and operated in compliance with their upstream license terms (see [backend/weights/README.md](./backend/weights/README.md)).
 
+
+# MineGuard-Nexus
+AI-Based Smart Governance and Compliance Monitoring System for Coal Mines
+
