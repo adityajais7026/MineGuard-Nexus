@@ -1,0 +1,23 @@
+# Secrets & local environments (NEVER bundle into images)
+.env
+.env.*
+!.env.example
+
+# Local virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Local development SQLite DB, user uploads & test suites
+*.db
+*.sqlite
+*.sqlite3
+storage/
+tests/
+weights/*.pt
+weights/*.pth
+weights/*.safetensors
+*.log
