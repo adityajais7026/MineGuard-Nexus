@@ -14,8 +14,9 @@ services:
         value: "false"
       - key: ENABLE_DEMO_SEED
         value: "false"
+      # Enables only the 6 server-gated non-admin demo login cards on /login (Super Admin strictly excluded)
       - key: ENABLE_DEMO_LOGIN_PANEL
-        value: "false"
+        value: "true"
       - key: ENABLE_API_DOCS
         value: "false"
       - key: RUN_MIGRATIONS_ON_STARTUP

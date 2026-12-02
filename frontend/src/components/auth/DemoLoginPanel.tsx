@@ -143,7 +143,7 @@ export function DemoLoginPanel({
                 aria-busy={isCardLoading}
                 data-demo-login-btn={acc.role}
                 onClick={() => onSelectRole(acc)}
-                className="gov-btn-primary mt-4 w-full justify-center py-2 text-xs"
+                className="gov-btn-primary mt-4 w-full justify-center py-2.5 text-xs"
               >
                 {isCardLoading ? (
                   <>

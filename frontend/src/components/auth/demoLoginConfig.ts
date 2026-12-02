@@ -51,3 +51,54 @@ export function filterAllowedDemoAccounts(accounts: DemoAccountEntry[] | undefin
   }
   return ordered;
 }
+
+export interface DemoConfigFetchOptions {
+  maxAttempts?: number;
+  retryDelayMs?: number;
+  isActive?: () => boolean;
+  onRetry?: (attempt: number, maxAttempts: number) => void;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+function isRetryableDemoConfigError(err: unknown): boolean {
+  if (typeof err === 'object' && err !== null && 'response' in err) {
+    const status = (err as { response?: { status?: number } }).response?.status;
+    if (typeof status === 'number') {
+      // Do not retry explicit 4xx client/auth denials; retry transient 5xx / gateway cold-start errors
+      return status >= 500 || status === 408 || status === 429;
+    }
+  }
+  return true;
+}
+
+export async function fetchDemoConfigWithRetry(
+  fetcher: () => Promise<DemoConfigResponse | null | undefined>,
+  options: DemoConfigFetchOptions = {}
+): Promise<DemoConfigResponse | null> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 2500);
+  const isActive = options.isActive ?? (() => true);
+  const sleep =
+    options.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (!isActive()) return null;
+    try {
+      const data = await fetcher();
+      const allowedAccounts = filterAllowedDemoAccounts(data?.accounts);
+      if (data?.enabled && allowedAccounts.length > 0) {
+        return { ...data, accounts: allowedAccounts };
+      }
+      // Explicit enabled=false or empty accounts: fail closed immediately without retrying
+      return null;
+    } catch (err) {
+      if (!isActive() || attempt >= maxAttempts || !isRetryableDemoConfigError(err)) {
+        return null;
+      }
+      options.onRetry?.(attempt + 1, maxAttempts);
+      await sleep(retryDelayMs * attempt);
+    }
+  }
+  return null;
+}

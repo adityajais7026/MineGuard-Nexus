@@ -301,3 +301,109 @@ test('Frontend auth files contain no demo emails, passwords, tokens, or Super Ad
     assert.doesNotMatch(content, /Login as Super Admin/i, `Super Admin demo button in ${path.basename(filePath)}`);
   }
 });
+
+test('fetchDemoConfigWithRetry recovers from cold-start 503/network errors and fails closed on enabled=false or 4xx', async () => {
+  const { mod, cleanup } = await importTsModule('components/auth/demoLoginConfig.ts');
+  try {
+    const { fetchDemoConfigWithRetry } = mod;
+
+    // 1. Recovers after transient 503 + network error during Render cold start and preserves exact 6 non-admin roles
+    let attempts = 0;
+    const retries = [];
+    const recovered = await fetchDemoConfigWithRetry(
+      async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          const err = new Error('Service Unavailable');
+          err.response = { status: 503 };
+          throw err;
+        }
+        if (attempts === 2) {
+          throw new Error('Network Error');
+        }
+        return {
+          enabled: true,
+          label: 'DEMO ENVIRONMENT',
+          notice: 'Demo notice',
+          accounts: [
+            { role: 'super_admin', label: 'Super Admin', description: 'Blocked', scope: 'All' },
+            ...SIX_DEMO_ACCOUNTS,
+          ],
+        };
+      },
+      {
+        maxAttempts: 3,
+        retryDelayMs: 1,
+        sleep: async () => {},
+        onRetry: (nextAttempt) => retries.push(nextAttempt),
+      },
+    );
+    assert.equal(attempts, 3);
+    assert.deepEqual(retries, [2, 3]);
+    assert.equal(recovered?.enabled, true);
+    assert.deepEqual(
+      recovered?.accounts.map((a) => a.role),
+      [
+        'mine_manager',
+        'safety_officer',
+        'environmental_officer',
+        'compliance_officer',
+        'site_supervisor',
+        'worker',
+      ],
+    );
+
+    // 2. Explicit enabled=false fails closed immediately with zero retries
+    let disabledAttempts = 0;
+    const disabledRes = await fetchDemoConfigWithRetry(
+      async () => {
+        disabledAttempts += 1;
+        return { enabled: false, label: null, notice: null, accounts: [] };
+      },
+      { maxAttempts: 3, retryDelayMs: 1, sleep: async () => {} },
+    );
+    assert.equal(disabledAttempts, 1);
+    assert.equal(disabledRes, null);
+
+    // 3. Explicit 403 error fails closed immediately with zero retries
+    let forbiddenAttempts = 0;
+    const forbiddenRes = await fetchDemoConfigWithRetry(
+      async () => {
+        forbiddenAttempts += 1;
+        const err = new Error('Forbidden');
+        err.response = { status: 403 };
+        throw err;
+      },
+      { maxAttempts: 3, retryDelayMs: 1, sleep: async () => {} },
+    );
+    assert.equal(forbiddenAttempts, 1);
+    assert.equal(forbiddenRes, null);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('DemoLoginPanel responsive layout supports mobile and desktop grids for all six role cards', async () => {
+  const { mod, cleanup } = await importTsModule('components/auth/DemoLoginPanel.tsx');
+  try {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.DemoLoginPanel, {
+        config: {
+          enabled: true,
+          label: 'DEMO ENVIRONMENT',
+          notice: 'Demo notice',
+          accounts: SIX_DEMO_ACCOUNTS,
+        },
+        loadingRole: null,
+        disabled: false,
+        error: null,
+        feedback: null,
+        onSelectRole: () => {},
+      }),
+    );
+    assert.match(html, /grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3/);
+    assert.match(html, /py-2\.5/);
+  } finally {
+    await cleanup();
+  }
+});

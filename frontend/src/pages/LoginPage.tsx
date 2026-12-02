@@ -9,7 +9,7 @@ import {
 import { api, extractErrorMessage } from '@/api/client';
 import { DemoLoginPanel } from '@/components/auth/DemoLoginPanel';
 import {
-  filterAllowedDemoAccounts,
+  fetchDemoConfigWithRetry,
   type DemoAccountEntry,
   type DemoConfigResponse,
 } from '@/components/auth/demoLoginConfig';
@@ -25,6 +25,7 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
 
   const [demoConfig, setDemoConfig] = useState<DemoConfigResponse | null>(null);
+  const [demoRetrying, setDemoRetrying] = useState(false);
   const [demoLoadingRole, setDemoLoadingRole] = useState<string | null>(null);
   const [demoError, setDemoError] = useState<string | null>(null);
   const [demoFeedback, setDemoFeedback] = useState<string | null>(null);
@@ -32,19 +33,25 @@ export function LoginPage() {
   useEffect(() => {
     let active = true;
     const loadDemoConfig = async () => {
-      try {
-        const res = await api.get<DemoConfigResponse>('/auth/demo-config');
-        const allowedAccounts = filterAllowedDemoAccounts(res.data?.accounts);
-        if (active && res.data?.enabled && allowedAccounts.length > 0) {
-          setDemoConfig({ ...res.data, accounts: allowedAccounts });
-        } else if (active) {
-          setDemoConfig(null);
+      const resolved = await fetchDemoConfigWithRetry(
+        async () => {
+          const res = await api.get<DemoConfigResponse>('/auth/demo-config', {
+            timeout: 25000,
+          });
+          return res.data;
+        },
+        {
+          maxAttempts: 3,
+          retryDelayMs: 2500,
+          isActive: () => active,
+          onRetry: () => {
+            if (active) setDemoRetrying(true);
+          },
         }
-      } catch {
-        // Fail closed: keep standard production sign-in screen when unavailable
-        if (active) {
-          setDemoConfig(null);
-        }
+      );
+      if (active) {
+        setDemoRetrying(false);
+        setDemoConfig(resolved);
       }
     };
     void loadDemoConfig();
@@ -229,6 +236,16 @@ export function LoginPage() {
               </div>
             </section>
           </div>
+
+          {demoRetrying && !demoConfig && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded border border-surface-border bg-white px-4 py-3 text-center text-xs text-slate-600"
+            >
+              Connecting to authentication service to check available role sign-in options...
+            </div>
+          )}
 
           {/* Try Demo Account — 6 Non-Privileged Role Cards (Server-Controlled via ENABLE_DEMO_LOGIN_PANEL) */}
           <DemoLoginPanel

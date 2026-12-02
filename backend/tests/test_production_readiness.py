@@ -51,7 +51,7 @@ def test_backend_docker_and_render_manifests_are_hardened():
     assert "pytest" not in req_body
     assert "ultralytics" not in req_body
 
-    # render.yaml enforces safe production defaults
+    # render.yaml enforces safe production defaults while allowing server-gated 6-role demo login cards
     assert "runtime: docker" in render_yaml
     assert "healthCheckPath: /health" in render_yaml
     assert "value: production" in render_yaml
@@ -60,6 +60,10 @@ def test_backend_docker_and_render_manifests_are_hardened():
     assert "ENABLE_DEMO_SEED" in render_yaml
     assert "ENABLE_DEMO_LOGIN_PANEL" in render_yaml
     assert "ENABLE_API_DOCS" in render_yaml
+    assert '- key: DEMO_MODE\n        value: "false"' in render_yaml.replace("\r\n", "\n")
+    assert '- key: ENABLE_DEMO_SEED\n        value: "false"' in render_yaml.replace("\r\n", "\n")
+    assert '- key: ENABLE_API_DOCS\n        value: "false"' in render_yaml.replace("\r\n", "\n")
+    assert '- key: ENABLE_DEMO_LOGIN_PANEL\n        value: "true"' in render_yaml.replace("\r\n", "\n")
 
 
 def test_vercel_config_and_env_examples_complete_without_secrets():
