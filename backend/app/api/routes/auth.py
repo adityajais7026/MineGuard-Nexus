@@ -426,6 +426,8 @@ def get_demo_login_config(db: Session = Depends(get_db)):
         user_row = existing_users.get(entry["email"])
         if user_row is None or user_row.status != "active":
             continue
+        if not (user_row.employee_code or "").upper().startswith(DEMO_EMP_PREFIX):
+            continue
         if user_row.mine is None or not user_row.mine.is_demo:
             continue
         actual_roles = {r.code for r in user_row.roles}

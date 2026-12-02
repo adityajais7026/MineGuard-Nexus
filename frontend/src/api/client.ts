@@ -59,7 +59,12 @@ api.interceptors.response.use(
     const originalRequest = error.config;
     if (error.response?.status === 401 && !originalRequest._retry) {
       const refresh = getRefreshToken();
-      if (!refresh || originalRequest.url?.includes('/auth/login') || originalRequest.url?.includes('/auth/refresh')) {
+      if (
+        !refresh ||
+        originalRequest.url?.includes('/auth/login') ||
+        originalRequest.url?.includes('/auth/demo-login') ||
+        originalRequest.url?.includes('/auth/refresh')
+      ) {
         clearTokens();
         return Promise.reject(error);
       }

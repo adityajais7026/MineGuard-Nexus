@@ -1209,3 +1209,220 @@ def test_workflow_d_compliance_inspection_and_worker_personal_tasks(demo_e2e_env
         ).status_code
         == 403
     )
+
+
+def test_demo_login_rejects_super_admin_non_demo_accounts_and_preserves_session_flow(demo_e2e_env, monkeypatch):
+    """Regression coverage for the 6-role demo login cards, session lifecycle, and fail-closed isolation."""
+    client = demo_e2e_env["client"]
+    SessionLocal = demo_e2e_env["SessionLocal"]
+    auth_rate_limiter.reset()
+
+    expected_roles = [
+        ("mine_manager", "Mine Manager"),
+        ("safety_officer", "Safety Officer"),
+        ("environmental_officer", "Environmental Officer"),
+        ("compliance_officer", "Compliance Officer"),
+        ("site_supervisor", "Site Supervisor"),
+        ("worker", "Worker"),
+    ]
+
+    # 1. Server-side flag disabled -> cards hidden (demo-config disabled) and ALL 6 roles rejected (403)
+    monkeypatch.setattr(
+        auth_route,
+        "get_settings",
+        lambda: SimpleNamespace(ENABLE_DEMO_LOGIN_PANEL=False, ACCESS_TOKEN_EXPIRE_MINUTES=30),
+    )
+    off_cfg = client.get("/api/v1/auth/demo-config")
+    assert off_cfg.status_code == 200
+    assert off_cfg.json() == {"enabled": False, "label": None, "notice": None, "accounts": []}
+    for role_code, _ in expected_roles:
+        assert client.post("/api/v1/auth/demo-login", json={"role": role_code}).status_code == 403
+
+    # 2. Server-side flag enabled -> exact 6 roles & labels exposed, zero emails/passwords/Super Admin
+    auth_rate_limiter.reset()
+    monkeypatch.setattr(
+        auth_route,
+        "get_settings",
+        lambda: SimpleNamespace(ENABLE_DEMO_LOGIN_PANEL=True, ACCESS_TOKEN_EXPIRE_MINUTES=30),
+    )
+    on_cfg = client.get("/api/v1/auth/demo-config")
+    assert on_cfg.status_code == 200
+    cfg_body = on_cfg.json()
+    assert cfg_body["enabled"] is True
+    assert [(a["role"], a["label"]) for a in cfg_body["accounts"]] == expected_roles
+    assert "@" not in on_cfg.text
+    assert DEMO_EMAIL_DOMAIN not in on_cfg.text.lower()
+    assert "super_admin" not in on_cfg.text.lower()
+    assert "password" not in on_cfg.text.lower()
+
+    # 3. Each of the 6 allowed roles signs in as its exact role and works with refresh + logout
+    for role_code, _ in expected_roles:
+        auth_rate_limiter.reset()
+        login_res = client.post("/api/v1/auth/demo-login", json={"role": role_code})
+        assert login_res.status_code == 200, f"demo-login failed for {role_code}: {login_res.text}"
+        payload = login_res.json()
+        assert payload["user"]["roles"] == [role_code]
+        assert payload["user"]["email"].endswith(f"@{DEMO_EMAIL_DOMAIN}")
+        assert (payload["user"]["employee_code"] or "").startswith("DEMO-EMP-")
+
+        me_res = client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {payload['access_token']}"},
+        )
+        assert me_res.status_code == 200
+        assert me_res.json()["roles"] == [role_code]
+
+        refresh_res = client.post("/api/v1/auth/refresh", json={"refresh_token": payload["refresh_token"]})
+        assert refresh_res.status_code == 200
+        rotated_access = refresh_res.json()["access_token"]
+        rotated_refresh = refresh_res.json()["refresh_token"]
+
+        logout_res = client.post(
+            "/api/v1/auth/logout",
+            json={"refresh_token": rotated_refresh},
+            headers={"Authorization": f"Bearer {rotated_access}"},
+        )
+        assert logout_res.status_code == 200
+        assert client.post("/api/v1/auth/refresh", json={"refresh_token": rotated_refresh}).status_code == 401
+
+    # 4. Super Admin (any casing/whitespace) and non-demo account identifiers are strictly rejected (403)
+    auth_rate_limiter.reset()
+    for disallowed in (
+        "super_admin",
+        "SUPER_ADMIN",
+        "  Super_Admin ",
+        "admin",
+        "real.worker@coalcorp.in",
+        "private.real.admin@coalcorp.in",
+    ):
+        assert client.post("/api/v1/auth/demo-login", json={"role": disallowed}).status_code == 403
+
+    # 5. Non-demo accounts & tampered demo-slot invariants are rejected by BOTH demo-config and demo-login
+    demo_worker_email = auth_route.PUBLIC_DEMO_ROLE_EMAILS["worker"]
+    with SessionLocal() as db:
+        worker_role = db.scalar(select(Role).where(Role.code == "worker"))
+        sa_role = db.scalar(select(Role).where(Role.code == "super_admin"))
+        demo_worker = db.scalar(select(User).where(User.email == demo_worker_email))
+        assert demo_worker is not None
+        orig_emp_code = demo_worker.employee_code
+        orig_mine_id = demo_worker.mine_id
+        orig_status = demo_worker.status
+
+        real_mine = Mine(
+            code="REAL-NONDEMO-901",
+            name="Real Non-Demo Colliery",
+            mine_type="underground",
+            state="Jharkhand",
+            district="Dhanbad",
+            status="active",
+            is_demo=False,
+        )
+        real_worker = User(
+            email="real.worker.nondemo@coalcorp.in",
+            password_hash=hash_password("RealWorkerPass!2026"),
+            full_name="Real Non-Demo Worker",
+            employee_code="REAL-WRK-901",
+            status="active",
+            is_verified=True,
+        )
+        db.add_all([real_mine, real_worker])
+        db.flush()
+        real_worker.mine_id = real_mine.id
+        db.add(UserRole(user_id=real_worker.id, role_id=worker_role.id))
+        db.commit()
+        real_mine_id = real_mine.id
+        real_worker_id = real_worker.id
+        demo_worker_id = demo_worker.id
+        sa_role_id = sa_role.id
+
+    try:
+        # Presence of a real worker on a real mine NEVER leaks into demo-login
+        auth_rate_limiter.reset()
+        dl_wrk = client.post("/api/v1/auth/demo-login", json={"role": "worker"})
+        assert dl_wrk.status_code == 200
+        assert dl_wrk.json()["user"]["email"] == demo_worker_email
+
+        # (a) Non-demo employee_code -> hidden from demo-config & 403 on demo-login
+        with SessionLocal() as db:
+            u = db.get(User, demo_worker_id)
+            u.employee_code = "REAL-EMP-777"
+            db.commit()
+        cfg_a = client.get("/api/v1/auth/demo-config").json()
+        assert "worker" not in [a["role"] for a in cfg_a["accounts"]]
+        assert client.post("/api/v1/auth/demo-login", json={"role": "worker"}).status_code == 403
+
+        # (b) Bound to non-demo mine -> hidden from demo-config & 403 on demo-login
+        with SessionLocal() as db:
+            u = db.get(User, demo_worker_id)
+            u.employee_code = orig_emp_code
+            u.mine_id = real_mine_id
+            db.commit()
+        cfg_b = client.get("/api/v1/auth/demo-config").json()
+        assert "worker" not in [a["role"] for a in cfg_b["accounts"]]
+        assert client.post("/api/v1/auth/demo-login", json={"role": "worker"}).status_code == 403
+
+        # (c) Escalated with super_admin role -> hidden from demo-config & 403 on demo-login
+        with SessionLocal() as db:
+            u = db.get(User, demo_worker_id)
+            u.mine_id = orig_mine_id
+            db.add(UserRole(user_id=demo_worker_id, role_id=sa_role_id))
+            db.commit()
+        cfg_c = client.get("/api/v1/auth/demo-config").json()
+        assert "worker" not in [a["role"] for a in cfg_c["accounts"]]
+        assert client.post("/api/v1/auth/demo-login", json={"role": "worker"}).status_code == 403
+
+        # (d) Disabled demo account -> hidden from demo-config & 403 on demo-login
+        with SessionLocal() as db:
+            sa_link = db.scalar(
+                select(UserRole).where(UserRole.user_id == demo_worker_id, UserRole.role_id == sa_role_id)
+            )
+            if sa_link is not None:
+                db.delete(sa_link)
+            u = db.get(User, demo_worker_id)
+            u.status = "disabled"
+            db.commit()
+        cfg_d = client.get("/api/v1/auth/demo-config").json()
+        assert "worker" not in [a["role"] for a in cfg_d["accounts"]]
+        assert client.post("/api/v1/auth/demo-login", json={"role": "worker"}).status_code == 403
+    finally:
+        with SessionLocal() as db:
+            sa_link = db.scalar(
+                select(UserRole).where(UserRole.user_id == demo_worker_id, UserRole.role_id == sa_role_id)
+            )
+            if sa_link is not None:
+                db.delete(sa_link)
+            u = db.get(User, demo_worker_id)
+            if u is not None:
+                u.employee_code = orig_emp_code
+                u.mine_id = orig_mine_id
+                u.status = orig_status
+            rw = db.get(User, real_worker_id)
+            if rw is not None:
+                db.delete(rw)
+            rm = db.get(Mine, real_mine_id)
+            if rm is not None:
+                db.delete(rm)
+            db.commit()
+
+    # 6. Rate limiting remains enforced on /auth/demo-login
+    monkeypatch.setattr(
+        deps_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            AUTH_RATE_LIMIT_MAX_REQUESTS=2,
+            AUTH_RATE_LIMIT_WINDOW_SECONDS=60,
+            TRUSTED_PROXY_IPS="127.0.0.1,::1",
+            TRUSTED_CLIENT_IP_HEADER="",
+        ),
+    )
+    auth_rate_limiter.max_requests = None
+    auth_rate_limiter.window_seconds = None
+    auth_rate_limiter.reset()
+    try:
+        assert client.post("/api/v1/auth/demo-login", json={"role": "worker"}).status_code == 200
+        assert client.post("/api/v1/auth/demo-login", json={"role": "worker"}).status_code == 200
+        assert client.post("/api/v1/auth/demo-login", json={"role": "worker"}).status_code == 429
+    finally:
+        auth_rate_limiter.max_requests = None
+        auth_rate_limiter.window_seconds = None
+        auth_rate_limiter.reset()
