@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import QueuePool
 from starlette.websockets import WebSocketDisconnect
 
 from app.core.database import Base, get_db
@@ -13,6 +14,7 @@ from app.core.rbac import PERMISSION_DEFINITIONS, ROLE_DEFINITIONS, ROLE_PERMISS
 from app.core.security import create_access_token, create_refresh_token, hash_password
 from app.main import app
 from app.models import Department, Mine, Permission, Role, RolePermission, User, UserRole
+from app.websocket.manager import ws_manager
 
 
 def _seed_rbac(db):
@@ -213,3 +215,148 @@ def test_websocket_auth_ping_realtime_push_and_mine_scoping(notif_env):
     read_all = client.post("/api/v1/notifications/read-all", headers=s1_headers)
     assert read_all.status_code == 200
     assert read_all.json()["marked_read"] == 1
+
+
+def test_websocket_releases_db_session_and_pool_connection_before_receive_loop(tmp_path):
+    """Verify open WebSockets do not hold DB sessions/pool connections and disconnect cleanly."""
+    db_file = tmp_path / "ws_pool_lifecycle.db"
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+        poolclass=QueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=1,
+    )
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+
+    with SessionLocal() as db:
+        roles = _seed_rbac(db)
+        mine = Mine(code="WS-M1", name="WS Pool Mine", mine_type="underground", state="JH", district="DHN")
+        db.add(mine)
+        db.flush()
+        dept = Department(mine_id=mine.id, code="SAF", name="Safety")
+        db.add(dept)
+        db.flush()
+        pw = hash_password("TestPass!2026")
+        u1 = User(
+            email="ws1@example.com",
+            password_hash=pw,
+            full_name="WS Officer One",
+            employee_code="EMP-WS1",
+            status="active",
+            is_verified=True,
+            mine_id=mine.id,
+            department_id=dept.id,
+        )
+        u2 = User(
+            email="ws2@example.com",
+            password_hash=pw,
+            full_name="WS Officer Two",
+            employee_code="EMP-WS2",
+            status="active",
+            is_verified=True,
+            mine_id=mine.id,
+            department_id=dept.id,
+        )
+        u_sus = User(
+            email="wssus@example.com",
+            password_hash=pw,
+            full_name="Suspended WS User",
+            employee_code="EMP-WSSUS",
+            status="suspended",
+            is_verified=True,
+            mine_id=mine.id,
+            department_id=dept.id,
+        )
+        db.add_all([u1, u2, u_sus])
+        db.flush()
+        db.add_all([
+            UserRole(user_id=u1.id, role_id=roles["safety_officer"].id),
+            UserRole(user_id=u2.id, role_id=roles["worker"].id),
+            UserRole(user_id=u_sus.id, role_id=roles["worker"].id),
+        ])
+        db.commit()
+        u1_id, u2_id = str(u1.id), str(u2.id)
+        t1 = create_access_token(u1_id, ["safety_officer"])
+        t2 = create_access_token(u2_id, ["worker"])
+        t_sus = create_access_token(str(u_sus.id), ["worker"])
+        t_ref = create_refresh_token(u1_id)[0]
+
+    assert engine.pool.checkedout() == 0
+
+    session_stats = {"opened": 0, "closed": 0, "active": 0}
+
+    def tracked_get_db():
+        session_stats["opened"] += 1
+        session_stats["active"] += 1
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+            session_stats["active"] -= 1
+            session_stats["closed"] += 1
+
+    app.dependency_overrides[get_db] = tracked_get_db
+    try:
+        with TestClient(app) as client:
+            # 1. Invalid / refresh tokens fail before opening any DB session
+            with pytest.raises(WebSocketDisconnect) as exc_bad:
+                with client.websocket_connect("/api/v1/ws/notifications?token=invalid.jwt") as ws:
+                    ws.receive_text()
+            assert exc_bad.value.code == 4001
+
+            with pytest.raises(WebSocketDisconnect) as exc_ref:
+                with client.websocket_connect(f"/api/v1/ws/notifications?token={t_ref}") as ws:
+                    ws.receive_text()
+            assert exc_ref.value.code == 4001
+            assert session_stats["opened"] == 0
+            assert engine.pool.checkedout() == 0
+
+            # 2. Suspended user opens one short-lived DB session, closes it immediately, and rejects with 4003
+            with pytest.raises(WebSocketDisconnect) as exc_sus:
+                with client.websocket_connect(f"/api/v1/ws/notifications?token={t_sus}") as ws:
+                    ws.receive_text()
+            assert exc_sus.value.code == 4003
+            assert session_stats["opened"] == 1
+            assert session_stats["closed"] == 1
+            assert session_stats["active"] == 0
+            assert engine.pool.checkedout() == 0
+
+            # 3. Two simultaneous open WebSockets on a pool_size=1, max_overflow=0 pool do NOT exhaust or hold connections
+            with client.websocket_connect(f"/api/v1/ws/notifications?token={t1}") as ws1:
+                hello1 = json.loads(ws1.receive_text())
+                assert hello1 == {"type": "connected", "user_id": u1_id}
+                assert session_stats["active"] == 0
+                assert engine.pool.checkedout() == 0
+
+                with client.websocket_connect(f"/api/v1/ws/notifications?token={t2}") as ws2:
+                    hello2 = json.loads(ws2.receive_text())
+                    assert hello2 == {"type": "connected", "user_id": u2_id}
+                    assert session_stats["active"] == 0
+                    assert engine.pool.checkedout() == 0
+
+                    # HTTP endpoint using the same 1-connection pool succeeds while both WebSockets are open
+                    notif_res = client.get("/api/v1/notifications", headers={"Authorization": f"Bearer {t1}"})
+                    assert notif_res.status_code == 200
+                    assert session_stats["active"] == 0
+                    assert engine.pool.checkedout() == 0
+
+                    ws1.send_text("ping")
+                    assert json.loads(ws1.receive_text()) == {"type": "pong"}
+                    ws2.send_text("ping")
+                    assert json.loads(ws2.receive_text()) == {"type": "pong"}
+
+                    closed_before_disconnect = session_stats["closed"]
+
+            # 4. Clean WebSocket disconnects trigger zero DB teardown/close activity and unregister connections
+            assert session_stats["closed"] == closed_before_disconnect
+            assert session_stats["active"] == 0
+            assert engine.pool.checkedout() == 0
+            assert u1_id not in ws_manager._connections
+            assert u2_id not in ws_manager._connections
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()

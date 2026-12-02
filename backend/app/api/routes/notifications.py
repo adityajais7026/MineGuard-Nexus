@@ -102,20 +102,35 @@ def mark_all_read(
     return {"marked_read": len(rows)}
 
 
-@router.websocket("/ws/notifications")
-async def notifications_websocket(websocket: WebSocket, token: str = Query(...), db: Session = Depends(get_db)):
+def _authenticate_websocket_user(websocket: WebSocket, token: str) -> tuple[Optional[uuid.UUID], Optional[int]]:
+    """Validate access JWT and active user using a short-lived DB session closed immediately."""
     try:
         payload = decode_token(token)
         if payload.get("type") != "access":
-            await websocket.close(code=4001)
-            return
+            return None, 4001
         user_id = uuid.UUID(str(payload.get("sub")))
-        user = db.get(User, user_id)
-        if user is None or user.status != "active":
-            await websocket.close(code=4003)
-            return
     except (jwt.InvalidTokenError, ValueError):
-        await websocket.close(code=4001)
+        return None, 4001
+
+    db_provider = websocket.app.dependency_overrides.get(get_db, get_db)
+    db_gen = db_provider()
+    try:
+        db = next(db_gen)
+        user = db.get(User, user_id)
+        is_active = user is not None and user.status == "active"
+    finally:
+        db_gen.close()
+
+    if not is_active:
+        return None, 4003
+    return user_id, None
+
+
+@router.websocket("/ws/notifications")
+async def notifications_websocket(websocket: WebSocket, token: str = Query(...)):
+    user_id, close_code = _authenticate_websocket_user(websocket, token)
+    if close_code is not None or user_id is None:
+        await websocket.close(code=close_code or 4001)
         return
 
     await ws_manager.connect(user_id, websocket)
