@@ -1,17 +1,21 @@
 """Security hardening tests (Phase 12): headers, CORS, token reuse detection, rate limiting, upload magic bytes & path safety."""
 
+from types import SimpleNamespace
+import uuid
+
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from app.api import deps as deps_mod
 from app.api.deps import auth_rate_limiter
 from app.core.database import Base, get_db
 from app.core.seed import seed_rbac
 from app.core.security import create_access_token, hash_password
 from app.main import app
-from app.models import AuditLog, User, UserRole
+from app.models import Attachment, AuditLog, Department, Mine, User, UserRole
 from app.services.storage_service import storage_service
 
 
@@ -159,38 +163,115 @@ def test_refresh_token_rotation_reuse_detection_and_logout(sec_env):
     assert client.post("/api/v1/auth/refresh", json={"refresh_token": rt3}).status_code == 401
 
 
-def test_auth_rate_limiting_per_forwarded_client_ip(sec_env):
-    client = sec_env["client"]
-    orig_max = auth_rate_limiter.max_requests
-    auth_rate_limiter.max_requests = 3
+def test_auth_rate_limiting_per_forwarded_client_ip(sec_env, monkeypatch):
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setattr(
+        deps_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            AUTH_RATE_LIMIT_MAX_REQUESTS=3,
+            AUTH_RATE_LIMIT_WINDOW_SECONDS=60,
+            TRUSTED_PROXY_IPS="127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+            TRUSTED_CLIENT_IP_HEADER="",
+        ),
+    )
+    auth_rate_limiter.max_requests = None
+    auth_rate_limiter.window_seconds = None
     auth_rate_limiter.reset()
+
     try:
-        for _ in range(3):
-            res = client.post(
+        # Verify rate limiter reads limits dynamically from Settings
+        assert auth_rate_limiter.max_requests == 3
+        assert auth_rate_limiter.window_seconds == 60
+
+        # 1. Verified trusted proxy (127.0.0.1): X-Forwarded-For parsed right-to-left
+        with TestClient(app, client=("127.0.0.1", 50000)) as proxy_client:
+            for _ in range(3):
+                res = proxy_client.post(
+                    "/api/v1/auth/login",
+                    json={"email": "sec.admin@example.com", "password": "WrongPassword!1"},
+                    headers={"X-Forwarded-For": "203.0.113.10"},
+                )
+                assert res.status_code == 401
+
+            # 4th attempt from same IP blocked with 429 + Retry-After
+            blocked = proxy_client.post(
                 "/api/v1/auth/login",
                 json={"email": "sec.admin@example.com", "password": "WrongPassword!1"},
                 headers={"X-Forwarded-For": "203.0.113.10"},
             )
-            assert res.status_code == 401
+            assert blocked.status_code == 429
+            assert int(blocked.headers.get("retry-after", "0")) >= 1
 
-        # 4th attempt from same IP blocked with 429 + Retry-After
-        blocked = client.post(
-            "/api/v1/auth/login",
-            json={"email": "sec.admin@example.com", "password": "WrongPassword!1"},
-            headers={"X-Forwarded-For": "203.0.113.10"},
-        )
-        assert blocked.status_code == 429
-        assert int(blocked.headers.get("retry-after", "0")) >= 1
+            # Spoofing a fake leftmost IP or trailing private proxy hop CANNOT bypass rate limit on 203.0.113.10
+            spoofed_left = proxy_client.post(
+                "/api/v1/auth/login",
+                json={"email": "sec.admin@example.com", "password": "SecHard!2026"},
+                headers={"X-Forwarded-For": "1.2.3.4, 203.0.113.10, 10.0.0.5"},
+            )
+            assert spoofed_left.status_code == 429
 
-        # Distinct IP is unaffected
-        other_ip = client.post(
-            "/api/v1/auth/login",
-            json={"email": "sec.admin@example.com", "password": "SecHard!2026"},
-            headers={"X-Forwarded-For": "203.0.113.11"},
-        )
-        assert other_ip.status_code == 200
+            # Distinct real IP behind trusted proxy is unaffected
+            other_ip = proxy_client.post(
+                "/api/v1/auth/login",
+                json={"email": "sec.admin@example.com", "password": "SecHard!2026"},
+                headers={"X-Forwarded-For": "203.0.113.11"},
+            )
+            assert other_ip.status_code == 200
+
+        # 2. Untrusted direct peer (198.51.100.77): forged X-Forwarded-For & CF headers are IGNORED
+        with TestClient(app, client=("198.51.100.77", 50000)) as direct_client:
+            for i in range(3):
+                res = direct_client.post(
+                    "/api/v1/auth/login",
+                    json={"email": "sec.admin@example.com", "password": "WrongPassword!1"},
+                    headers={
+                        "X-Forwarded-For": f"192.0.2.{i + 1}",
+                        "CF-Connecting-IP": f"192.0.2.{i + 10}",
+                        "True-Client-IP": f"192.0.2.{i + 20}",
+                    },
+                )
+                assert res.status_code == 401
+
+            # Rotating spoofed headers on the 4th attempt still hits 429 against 198.51.100.77
+            blocked_direct = direct_client.post(
+                "/api/v1/auth/login",
+                json={"email": "sec.admin@example.com", "password": "WrongPassword!1"},
+                headers={
+                    "X-Forwarded-For": "192.0.2.99",
+                    "CF-Connecting-IP": "192.0.2.100",
+                },
+            )
+            assert blocked_direct.status_code == 429
+
+        # 3. Render managed ingress (RENDER=true): True-Client-IP overrides spoofed X-Forwarded-For
+        auth_rate_limiter.reset()
+        monkeypatch.setenv("RENDER", "true")
+        with TestClient(app, client=("172.71.195.123", 50000)) as render_client:
+            for i in range(3):
+                r = render_client.post(
+                    "/api/v1/auth/login",
+                    json={"email": "sec.admin@example.com", "password": "WrongPassword!1"},
+                    headers={
+                        "True-Client-IP": "198.51.100.42",
+                        "X-Forwarded-For": f"1.1.1.{i}, 198.51.100.42, 172.71.195.123, 10.226.90.65",
+                    },
+                )
+                assert r.status_code == 401
+            assert (
+                render_client.post(
+                    "/api/v1/auth/login",
+                    json={"email": "sec.admin@example.com", "password": "WrongPassword!1"},
+                    headers={
+                        "True-Client-IP": "198.51.100.42",
+                        "X-Forwarded-For": "9.9.9.9, 198.51.100.42, 172.71.195.123, 10.226.90.65",
+                    },
+                ).status_code
+                == 429
+            )
     finally:
-        auth_rate_limiter.max_requests = orig_max
+        auth_rate_limiter.max_requests = None
+        auth_rate_limiter.window_seconds = None
         auth_rate_limiter.reset()
 
 
@@ -259,3 +340,80 @@ def test_file_upload_magic_bytes_entity_allowlist_and_path_traversal_defense(sec
     with pytest.raises(HTTPException) as exc2:
         storage_service.resolve_path("/etc/passwd")
     assert exc2.value.status_code == 400
+
+    # 7. General upload rejects entity_id
+    bad_gen = client.post(
+        "/api/v1/files/upload",
+        data={"entity_type": "general", "entity_id": str(uuid.uuid4())},
+        files={"file": ("note.txt", b"hello", "text/plain")},
+        headers=h,
+    )
+    assert bad_gen.status_code == 400
+
+
+def test_fail_closed_staged_dangling_attachments_and_unreferenced_ai_media(sec_env):
+    client = sec_env["client"]
+    h_sa = sec_env["headers"]
+    SessionLocal = sec_env["SessionLocal"]
+
+    with SessionLocal() as db:
+        roles = seed_rbac(db)
+        m1 = Mine(code="SEC-M1", name="Sec Mine 1", mine_type="underground", state="JH", district="DHN", is_demo=False)
+        db.add(m1)
+        db.flush()
+        d1 = Department(mine_id=m1.id, code="SAF", name="Safety")
+        db.add(d1)
+        db.flush()
+        u_worker = User(
+            email="sec.worker@example.com",
+            password_hash=hash_password("SecHard!2026"),
+            full_name="Sec Worker",
+            employee_code="SEC-WRK-1",
+            status="active",
+            is_verified=True,
+            mine_id=m1.id,
+            department_id=d1.id,
+        )
+        u_safety = User(
+            email="sec.safety@example.com",
+            password_hash=hash_password("SecHard!2026"),
+            full_name="Sec Safety",
+            employee_code="SEC-SAF-1",
+            status="active",
+            is_verified=True,
+            mine_id=m1.id,
+            department_id=d1.id,
+        )
+        db.add_all([u_worker, u_safety])
+        db.flush()
+        db.add_all([
+            UserRole(user_id=u_worker.id, role_id=roles["worker"].id),
+            UserRole(user_id=u_safety.id, role_id=roles["safety_officer"].id),
+        ])
+        db.commit()
+        h_worker = {"Authorization": f"Bearer {create_access_token(str(u_worker.id), ['worker'])}"}
+        h_safety = {"Authorization": f"Bearer {create_access_token(str(u_safety.id), ['safety_officer'])}"}
+
+    # 1. Staged incident upload (entity_id=None): uploader can download (200), other user with incidents:view is DENIED (403)
+    staged = client.post(
+        "/api/v1/files/upload",
+        data={"entity_type": "incident"},
+        files={"file": ("staged_evidence.pdf", b"%PDF-1.4 staged-secret", "application/pdf")},
+        headers=h_worker,
+    )
+    assert staged.status_code == 201
+    staged_id = staged.json()["id"]
+    assert client.get(f"/api/v1/files/{staged_id}/download", headers=h_worker).status_code == 200
+    assert client.get(f"/api/v1/files/{staged_id}/download", headers=h_safety).status_code == 403
+
+    # 2. Dangling attachment pointing to a non-existent incident UUID fails closed (403) for non-uploaders
+    with SessionLocal() as db:
+        att = db.get(Attachment, uuid.UUID(staged_id))
+        att.entity_id = str(uuid.uuid4())
+        db.commit()
+    assert client.get(f"/api/v1/files/{staged_id}/download", headers=h_safety).status_code == 403
+
+    # 3. Unreferenced file on disk in ai_annotated/ is rejected (404) even for super_admin
+    rel_unlinked, _ = storage_service.save_bytes(b"\xff\xd8\xff\xe0orphan-ai-frame", "ai_annotated", "orphan_frame.jpg")
+    assert client.get(f"/api/v1/files/ai-media/{rel_unlinked}", headers=h_safety).status_code == 404
+    assert client.get(f"/api/v1/files/ai-media/{rel_unlinked}", headers=h_sa).status_code == 404

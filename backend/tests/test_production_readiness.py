@@ -35,6 +35,8 @@ def test_backend_docker_and_render_manifests_are_hardened():
     ]
     assert all("seed" not in line for line in exec_lines)
     assert "--proxy-headers" in start_sh
+    assert "--forwarded-allow-ips='*'" not in start_sh
+    assert "TRUSTED_PROXY_IPS" in start_sh
     assert "uvicorn app.main:app" in start_sh
 
     # requirements-prod.txt avoids heavy PyTorch/pytest while retaining OpenCV ONNX + psycopg + argon2
@@ -94,6 +96,9 @@ def test_vercel_config_and_env_examples_complete_without_secrets():
         "AI_PPE_CLASSES",
         "AI_CONFIDENCE_THRESHOLD",
         "AI_DEDUP_WINDOW_SECONDS",
+        "AUTH_RATE_LIMIT_MAX_REQUESTS",
+        "AUTH_RATE_LIMIT_WINDOW_SECONDS",
+        "TRUSTED_PROXY_IPS",
     }
     assert required_settings.issubset(documented_keys)
     assert required_settings.issubset(set(Settings.model_fields.keys()))

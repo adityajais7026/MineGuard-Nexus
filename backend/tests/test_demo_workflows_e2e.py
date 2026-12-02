@@ -2,27 +2,39 @@
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+import uuid
 
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
+from app.api import deps as deps_mod
+from app.api.deps import auth_rate_limiter
 from app.api.routes import auth as auth_route
 from app.core import seed as seed_mod
 from app.core.database import Base, get_db
 from app.core.seed import DEMO_EMAIL_DOMAIN, DEMO_ROLE_DIRECTORY, seed_demo_data
+from app.core.security import hash_password
 from app.main import app
 from app.models import (
     AIDetectionEvent,
+    Attachment,
+    AuditLog,
     ComplianceRecord,
+    ComplianceRequirement,
     CorrectiveAction,
     EnvironmentalSensor,
+    Incident,
+    IncidentHistory,
     Inspection,
     Mine,
     MineLocation,
     Notification,
+    RefreshToken,
+    Role,
     User,
+    UserRole,
 )
 from app.services.storage_service import storage_service
 
@@ -167,36 +179,450 @@ def demo_e2e_env(tmp_path_factory):
         engine.dispose()
 
 
-def test_demo_login_config_flag_and_zero_password_exposure(demo_e2e_env, monkeypatch):
+def test_demo_login_config_flag_and_six_role_demo_login_security(demo_e2e_env, monkeypatch):
     client = demo_e2e_env["client"]
+    SessionLocal = demo_e2e_env["SessionLocal"]
 
-    # Disabled by default -> returns empty list
+    # 1. Disabled by default -> demo-config empty & demo-login strictly 403
     monkeypatch.setattr(
         auth_route,
         "get_settings",
-        lambda: SimpleNamespace(ENABLE_DEMO_LOGIN_PANEL=False),
+        lambda: SimpleNamespace(ENABLE_DEMO_LOGIN_PANEL=False, ACCESS_TOKEN_EXPIRE_MINUTES=30),
     )
     res_off = client.get("/api/v1/auth/demo-config")
     assert res_off.status_code == 200
-    assert res_off.json() == {"enabled": False, "label": None, "accounts": []}
+    assert res_off.json() == {"enabled": False, "label": None, "notice": None, "accounts": []}
+    assert client.post("/api/v1/auth/demo-login", json={"role": "mine_manager"}).status_code == 403
 
-    # Enabled -> lists 7 active roles with ZERO passwords or hashes
+    # 2. Enabled -> lists ONLY the 6 non-privileged demo roles (NEVER Super Admin, ZERO passwords/emails)
     monkeypatch.setattr(
         auth_route,
         "get_settings",
-        lambda: SimpleNamespace(ENABLE_DEMO_LOGIN_PANEL=True),
+        lambda: SimpleNamespace(ENABLE_DEMO_LOGIN_PANEL=True, ACCESS_TOKEN_EXPIRE_MINUTES=30),
     )
     res_on = client.get("/api/v1/auth/demo-config")
     assert res_on.status_code == 200
     body = res_on.json()
     assert body["enabled"] is True
     assert body["label"] == "DEMO ENVIRONMENT"
-    assert len(body["accounts"]) == 7
-    raw_json = res_on.text.lower()
-    assert "password_hash" not in raw_json
+    assert (
+        body["notice"]
+        == "Demo Environment — You are accessing simulated mining operations data. Changes may be visible to other demo users."
+    )
+    expected_public_roles = [
+        "mine_manager",
+        "safety_officer",
+        "environmental_officer",
+        "compliance_officer",
+        "site_supervisor",
+        "worker",
+    ]
+    assert [a["role"] for a in body["accounts"]] == expected_public_roles
+    assert "super_admin" not in res_on.text.lower()
+    assert "password" not in res_on.text.lower()
     for acc in body["accounts"]:
-        assert set(acc.keys()) == {"role", "label", "email", "scope"}
-        assert acc["email"].endswith(f"@{DEMO_EMAIL_DOMAIN}")
+        assert set(acc.keys()) == {"role", "label", "description", "scope"}
+
+    # 3. Super Admin and unknown roles are STRICTLY rejected (403) from /auth/demo-login
+    assert client.post("/api/v1/auth/demo-login", json={"role": "super_admin"}).status_code == 403
+    assert client.post("/api/v1/auth/demo-login", json={"role": "admin"}).status_code == 403
+    assert client.post("/api/v1/auth/demo-login", json={"role": "nonexistent"}).status_code == 403
+
+    # 4. All 6 designated demo roles authenticate cleanly via /auth/demo-login with real JWT + RBAC + AuditLog
+    for role_code in expected_public_roles:
+        dl = client.post("/api/v1/auth/demo-login", json={"role": role_code})
+        assert dl.status_code == 200, f"demo-login failed for {role_code}: {dl.text}"
+        tok = dl.json()["access_token"]
+        assert dl.json()["user"]["roles"] == [role_code]
+        me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok}"})
+        assert me.status_code == 200 and me.json()["roles"] == [role_code]
+        dash = client.get("/api/v1/dashboard/overview", headers={"Authorization": f"Bearer {tok}"})
+        assert dash.status_code == 200 and dash.json()["primary_role"] == role_code
+
+    with SessionLocal() as db:
+        demo_logins = db.scalars(select(AuditLog).where(AuditLog.action == "demo_user_login")).all()
+        assert len(demo_logins) >= 6
+
+    # 5. Strict demo-to-real isolation: create a real Super Admin, real Mine, and real Requirement
+    with SessionLocal() as db:
+        sa_role = db.scalar(select(Role).where(Role.code == "super_admin"))
+        real_sa = User(
+            email="private.real.admin@coalcorp.in",
+            password_hash=hash_password("RealSecretPass!2026"),
+            full_name="Private Real Super Admin",
+            employee_code="REAL-SA-001",
+            status="active",
+            is_verified=True,
+        )
+        real_mine = Mine(
+            code="REAL-OP-999",
+            name="Real Production Colliery",
+            mine_type="underground",
+            state="Jharkhand",
+            district="Dhanbad",
+            status="active",
+            is_demo=False,
+        )
+        real_req = ComplianceRequirement(
+            code="REAL-STAT-999",
+            title="Private Operational Statutory Filing",
+            regulatory_category="Safety",
+            authority_reference="CMR 2017",
+            description="Must never be visible or writable by demo accounts.",
+        )
+        db.add_all([real_sa, real_mine, real_req])
+        db.flush()
+        db.add(UserRole(user_id=real_sa.id, role_id=sa_role.id))
+        db.commit()
+        real_sa_id = str(real_sa.id)
+        real_mine_id = str(real_mine.id)
+        real_req_id = str(real_req.id)
+
+    try:
+        # Real Super Admin still signs in via standard /auth/login
+        real_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "private.real.admin@coalcorp.in", "password": "RealSecretPass!2026"},
+        )
+        assert real_login.status_code == 200
+
+        h = demo_e2e_env["headers"]
+        ids = demo_e2e_env["ids"]
+
+        # Demo users NEVER see real Super Admin in /admin/assignable-users
+        assignable = client.get("/api/v1/admin/assignable-users", headers=h["safety_officer"]).json()
+        assert all(u["id"] != real_sa_id for u in assignable)
+        assert all(u["email"].endswith(f"@{DEMO_EMAIL_DOMAIN}") for u in assignable)
+
+        # Demo Safety Officer CANNOT assign a demo CA or inspection to real Super Admin (403)
+        assert (
+            client.post(
+                "/api/v1/corrective-actions",
+                json={
+                    "title": "Attempt Assign Real Admin",
+                    "description": "Must be blocked by demo isolation.",
+                    "source_type": "incident",
+                    "mine_id": ids["dhn"],
+                    "assigned_to": real_sa_id,
+                    "priority": "high",
+                    "due_date": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
+                },
+                headers=h["safety_officer"],
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/v1/inspections",
+                json={
+                    "title": "Attempt Inspect By Real Admin",
+                    "category": "workplace_safety",
+                    "mine_id": ids["dhn"],
+                    "inspector_id": real_sa_id,
+                    "scheduled_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+                },
+                headers=h["compliance_officer"],
+            ).status_code
+            == 403
+        )
+
+        # Demo accounts CANNOT create incidents or compliance records on a real mine (403)
+        assert (
+            client.post(
+                "/api/v1/incidents",
+                json={
+                    "title": "Demo Write On Real Mine",
+                    "description": "Must be rejected with 403.",
+                    "category": "worker_reported",
+                    "severity": "medium",
+                    "priority": "medium",
+                    "mine_id": real_mine_id,
+                },
+                headers=h["worker"],
+            ).status_code
+            == 403
+        )
+
+        # Demo Compliance Officer NEVER sees real non-DEMO requirements and auto-prefixes created codes with DEMO-
+        demo_reqs = client.get("/api/v1/compliance/requirements", headers=h["compliance_officer"]).json()
+        assert all(r["id"] != real_req_id and r["code"].startswith("DEMO-") for r in demo_reqs)
+        created_req = client.post(
+            "/api/v1/compliance/requirements",
+            json={
+                "code": "CUSTOM-ISO-01",
+                "title": "Demo Custom Filing Check",
+                "regulatory_category": "Safety",
+                "authority_reference": "Simulated Circular",
+                "description": "Auto-prefixed with DEMO- for isolation.",
+            },
+            headers=h["compliance_officer"],
+        )
+        assert created_req.status_code == 201
+        assert created_req.json()["code"] == "DEMO-CUSTOM-ISO-01"
+
+        # Newly created demo incident is tagged is_demo=True and ingested reading is forced is_simulated=True
+        new_inc = client.post(
+            "/api/v1/incidents",
+            json={
+                "title": "Demo Worker Hazard Tag Verification",
+                "description": "Verifying automatic is_demo=True tagging for demo users.",
+                "category": "worker_reported",
+                "severity": "low",
+                "priority": "low",
+                "mine_id": ids["dhn"],
+            },
+            headers=h["worker"],
+        )
+        assert new_inc.status_code == 201 and new_inc.json()["is_demo"] is True
+
+        ing_forced = client.post(
+            "/api/v1/environmental/readings/ingest",
+            json={
+                "sensor_id": ids["sensor_ch4"],
+                "value": 0.42,
+                "is_simulated": False,
+                "source_protocol": "manual_field",
+            },
+            headers=h["environmental_officer"],
+        )
+        assert ing_forced.status_code == 201 and ing_forced.json()["is_simulated"] is True
+
+        # 6. Hardened AI detection reference & attachment fail-closed isolation checks
+        with SessionLocal() as db:
+            real_ai_rel, _ = storage_service.save_bytes(b"\xff\xd8\xff\xe0real-ai-frame", "ai_annotated", "real_frame.jpg")
+            real_ai = AIDetectionEvent(
+                event_code="AI-REAL-999",
+                source_type="image_upload",
+                model_name="yolov8n.onnx",
+                media_path=real_ai_rel,
+                annotated_media_path=real_ai_rel,
+                mine_id=real_mine.id,
+                uploaded_by=real_sa.id,
+                detections_json=[],
+                detected_classes=["person"],
+                violation_flag=True,
+                max_confidence=0.9,
+                review_status="pending_review",
+                is_demo=False,
+            )
+            non_demo_ai_in_dhn = AIDetectionEvent(
+                event_code="AI-NON-DEMO-DHN",
+                source_type="image_upload",
+                model_name="yolov8n.onnx",
+                media_path="ai_uploads/non_demo_dhn.jpg",
+                mine_id=uuid.UUID(ids["dhn"]),
+                uploaded_by=real_sa.id,
+                detections_json=[],
+                detected_classes=["person"],
+                violation_flag=True,
+                max_confidence=0.85,
+                review_status="pending_review",
+                is_demo=False,
+            )
+            real_staged_rel, _ = storage_service.save_bytes(b"%PDF-1.4 real-private", "evidence_incident", "real_staged.pdf")
+            real_staged_att = Attachment(
+                uploaded_by=real_sa.id,
+                entity_type="incident",
+                entity_id=None,
+                original_filename="real_staged.pdf",
+                stored_path=real_staged_rel,
+                content_type="application/pdf",
+                file_size_bytes=21,
+            )
+            unlinked_ai_rel, _ = storage_service.save_bytes(b"\xff\xd8\xff\xe0unlinked-ai", "ai_annotated", "unlinked_demo_audit.jpg")
+            db.add_all([real_ai, non_demo_ai_in_dhn, real_staged_att])
+            db.commit()
+            real_ai_id = str(real_ai.id)
+            non_demo_ai_id = str(non_demo_ai_in_dhn.id)
+            real_staged_att_id = str(real_staged_att.id)
+
+        # (a) Nonexistent ai_detection_event_id -> 400
+        assert (
+            client.post(
+                "/api/v1/incidents",
+                json={
+                    "title": "Bad AI Event Ref",
+                    "description": "References non-existent AI detection UUID.",
+                    "category": "equipment_hazard",
+                    "severity": "medium",
+                    "priority": "medium",
+                    "mine_id": ids["dhn"],
+                    "ai_detection_event_id": str(uuid.uuid4()),
+                },
+                headers=h["safety_officer"],
+            ).status_code
+            == 400
+        )
+
+        # (b) Cross-mine real ai_detection_event_id -> 403
+        assert (
+            client.post(
+                "/api/v1/incidents",
+                json={
+                    "title": "Cross-Mine Real AI Link Attempt",
+                    "description": "Must reject real mine AI event reference.",
+                    "category": "equipment_hazard",
+                    "severity": "medium",
+                    "priority": "medium",
+                    "mine_id": ids["dhn"],
+                    "ai_detection_event_id": real_ai_id,
+                },
+                headers=h["safety_officer"],
+            ).status_code
+            == 403
+        )
+
+        # (c) Non-demo ai_detection_event_id even in same mine -> 403 for demo user
+        assert (
+            client.post(
+                "/api/v1/incidents",
+                json={
+                    "title": "Non-Demo AI Event Link Attempt",
+                    "description": "Demo account cannot link is_demo=False AI event.",
+                    "category": "equipment_hazard",
+                    "severity": "medium",
+                    "priority": "medium",
+                    "mine_id": ids["dhn"],
+                    "ai_detection_event_id": non_demo_ai_id,
+                },
+                headers=h["safety_officer"],
+            ).status_code
+            == 403
+        )
+
+        # (d) Valid demo ai_detection_event_id in same demo mine -> 201
+        valid_ai_inc = client.post(
+            "/api/v1/incidents",
+            json={
+                "title": "Demo Valid AI Event Incident",
+                "description": "Valid link to demo mine AI detection event.",
+                "category": "ppe_violation",
+                "severity": "high",
+                "priority": "high",
+                "mine_id": ids["dhn"],
+                "ai_detection_event_id": ids["ai_pending_dhn"],
+            },
+            headers=h["safety_officer"],
+        )
+        assert valid_ai_inc.status_code == 201, valid_ai_inc.text
+        assert valid_ai_inc.json()["ai_detection_event_id"] == ids["ai_pending_dhn"]
+
+        # (e) Uploading attachment against real mine ai_detection entity_id -> 403
+        assert (
+            client.post(
+                "/api/v1/files/upload",
+                data={"entity_type": "ai_detection", "entity_id": real_ai_id},
+                files={"file": ("spoof.jpg", b"\xff\xd8\xff\xe0fake-jpg", "image/jpeg")},
+                headers=h["safety_officer"],
+            ).status_code
+            == 403
+        )
+
+        # (f) Downloading real user's staged/unlinked attachment fails closed -> 403
+        assert client.get(f"/api/v1/files/{real_staged_att_id}/download", headers=h["safety_officer"]).status_code == 403
+
+        # (g) Downloading real mine AI media -> 403; unreferenced AI media -> 404
+        assert client.get(f"/api/v1/files/ai-media/{real_ai_rel}", headers=h["safety_officer"]).status_code == 403
+        assert client.get(f"/api/v1/files/ai-media/{unlinked_ai_rel}", headers=h["safety_officer"]).status_code == 404
+    finally:
+        # Remove temporary entities so subsequent module tests see exact seeded 7-user / 3-mine / 16-worker-incident counts
+        with SessionLocal() as db:
+            for tmp_title in ("Demo Worker Hazard Tag Verification", "Demo Valid AI Event Incident"):
+                tmp_inc = db.scalar(select(Incident).where(Incident.title == tmp_title))
+                if tmp_inc is not None:
+                    db.query(IncidentHistory).filter(IncidentHistory.incident_id == tmp_inc.id).delete()
+                    db.delete(tmp_inc)
+            db.query(Attachment).filter(Attachment.original_filename == "real_staged.pdf").delete()
+            db.query(AIDetectionEvent).filter(
+                AIDetectionEvent.event_code.in_(["AI-REAL-999", "AI-NON-DEMO-DHN"])
+            ).delete(synchronize_session=False)
+            db.query(RefreshToken).filter(RefreshToken.user_id == real_sa.id).delete()
+            db.query(UserRole).filter(UserRole.user_id == real_sa.id).delete()
+            db.query(AuditLog).filter(AuditLog.user_id == real_sa.id).delete()
+            db.query(User).filter(User.email == "private.real.admin@coalcorp.in").delete()
+            db.query(Mine).filter(Mine.code == "REAL-OP-999").delete()
+            db.query(ComplianceRequirement).filter(
+                ComplianceRequirement.code.in_(["REAL-STAT-999", "DEMO-CUSTOM-ISO-01"])
+            ).delete(synchronize_session=False)
+            db.commit()
+
+
+def test_demo_login_rate_limiting_returns_429_and_resists_xff_spoofing(demo_e2e_env, monkeypatch):
+    """Explicit HTTP 429 verification for POST /api/v1/auth/demo-login with verified proxy IP resolution."""
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setattr(
+        auth_route,
+        "get_settings",
+        lambda: SimpleNamespace(ENABLE_DEMO_LOGIN_PANEL=True, ACCESS_TOKEN_EXPIRE_MINUTES=30),
+    )
+    monkeypatch.setattr(
+        deps_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            AUTH_RATE_LIMIT_MAX_REQUESTS=3,
+            AUTH_RATE_LIMIT_WINDOW_SECONDS=60,
+            TRUSTED_PROXY_IPS="127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+            TRUSTED_CLIENT_IP_HEADER="",
+        ),
+    )
+    auth_rate_limiter.max_requests = None
+    auth_rate_limiter.window_seconds = None
+    auth_rate_limiter.reset()
+
+    try:
+        # 1. Behind verified proxy: 3 demo logins allowed, 4th returns HTTP 429 + Retry-After
+        with TestClient(app, client=("127.0.0.1", 50000)) as proxy_client:
+            for _ in range(3):
+                ok = proxy_client.post(
+                    "/api/v1/auth/demo-login",
+                    json={"role": "worker"},
+                    headers={"X-Forwarded-For": "198.51.100.25"},
+                )
+                assert ok.status_code == 200, ok.text
+
+            blocked = proxy_client.post(
+                "/api/v1/auth/demo-login",
+                json={"role": "worker"},
+                headers={"X-Forwarded-For": "198.51.100.25"},
+            )
+            assert blocked.status_code == 429
+            assert int(blocked.headers.get("retry-after", "0")) >= 1
+
+            # Forging a fake leftmost X-Forwarded-For IP cannot bypass 429
+            spoofed = proxy_client.post(
+                "/api/v1/auth/demo-login",
+                json={"role": "mine_manager"},
+                headers={"X-Forwarded-For": "9.9.9.9, 198.51.100.25"},
+            )
+            assert spoofed.status_code == 429
+
+            # Distinct client IP is unaffected
+            other = proxy_client.post(
+                "/api/v1/auth/demo-login",
+                json={"role": "worker"},
+                headers={"X-Forwarded-For": "198.51.100.26"},
+            )
+            assert other.status_code == 200
+
+        # 2. Direct untrusted peer: rotating X-Forwarded-For headers cannot evade HTTP 429
+        with TestClient(app, client=("198.51.100.88", 50000)) as direct_client:
+            for i in range(3):
+                ok = direct_client.post(
+                    "/api/v1/auth/demo-login",
+                    json={"role": "worker"},
+                    headers={"X-Forwarded-For": f"203.0.113.{i + 50}"},
+                )
+                assert ok.status_code == 200
+            blocked_direct = direct_client.post(
+                "/api/v1/auth/demo-login",
+                json={"role": "worker"},
+                headers={"X-Forwarded-For": "203.0.113.200"},
+            )
+            assert blocked_direct.status_code == 429
+    finally:
+        auth_rate_limiter.max_requests = None
+        auth_rate_limiter.window_seconds = None
+        auth_rate_limiter.reset()
 
 
 def test_all_seven_role_dashboards_and_cross_mine_isolation(demo_e2e_env):

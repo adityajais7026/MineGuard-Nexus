@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     ENABLE_API_DOCS: bool = True
     AUTH_RATE_LIMIT_MAX_REQUESTS: int = 40
     AUTH_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    TRUSTED_PROXY_IPS: str = "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    TRUSTED_CLIENT_IP_HEADER: str = ""
 
     DATABASE_URL: str = ""
     DB_POOL_SIZE: int = 5

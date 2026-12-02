@@ -31,6 +31,35 @@ ENTITY_VIEW_PERMISSIONS: dict[str, str] = {
 }
 
 
+ENTITY_UPLOAD_PERMISSIONS: dict[str, tuple[str, ...]] = {
+    "incident": (
+        "incidents:create",
+        "incidents:edit",
+        "incidents:investigate",
+        "incidents:verify",
+        "corrective_actions:submit_evidence",
+    ),
+    "corrective_action": (
+        "corrective_actions:submit_evidence",
+        "corrective_actions:create",
+        "corrective_actions:verify",
+    ),
+    "compliance": (
+        "compliance:submit_evidence",
+        "compliance:review",
+        "compliance:manage_requirements",
+    ),
+    "inspection": (
+        "inspections:conduct",
+        "inspections:create",
+    ),
+    "ai_detection": (
+        "ai_monitoring:upload",
+        "ai_monitoring:review",
+    ),
+}
+
+
 def _ensure_attachment_access(db: Session, ctx: CurrentUserContext, att: Attachment) -> None:
     if ctx.is_super_admin or att.uploaded_by == ctx.user.id:
         return
@@ -47,46 +76,72 @@ def _ensure_attachment_access(db: Session, ctx: CurrentUserContext, att: Attachm
             detail=f"Insufficient permissions. Missing: {req_perm}",
         )
 
-    if att.entity_id:
-        try:
-            eid = uuid.UUID(att.entity_id)
-        except ValueError:
-            eid = None
-        if eid is not None:
-            mine_id: uuid.UUID | None = None
-            if att.entity_type == "incident":
-                inc = db.get(Incident, eid)
-                if inc is not None:
-                    if ctx.is_worker_only and inc.reported_by != ctx.user.id:
-                        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this attachment.")
-                    mine_id = inc.mine_id
-            elif att.entity_type == "corrective_action":
-                ca = db.get(CorrectiveAction, eid)
-                if ca is not None:
-                    if (
-                        (ctx.is_worker_only or ("site_supervisor" in ctx.role_codes and len(ctx.role_codes) == 1))
-                        and ca.assigned_to != ctx.user.id
-                    ):
-                        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this attachment.")
-                    mine_id = ca.mine_id
-            elif att.entity_type == "compliance":
-                rec = db.get(ComplianceRecord, eid)
-                if rec is not None:
-                    mine_id = rec.mine_id
-            elif att.entity_type == "inspection":
-                insp = db.get(Inspection, eid)
-                if insp is not None:
-                    mine_id = insp.mine_id
-            elif att.entity_type == "ai_detection":
-                ev = db.get(AIDetectionEvent, eid)
-                if ev is not None:
-                    mine_id = ev.mine_id
+    # Fail closed on staged/unlinked, malformed, or dangling entity references
+    if not att.entity_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Staged or unlinked attachments are restricted to their uploader.",
+        )
+    try:
+        eid = uuid.UUID(att.entity_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Attachment reference is invalid.",
+        )
 
-            if mine_id is not None and ctx.user.mine_id is not None and mine_id != ctx.user.mine_id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Attachment belongs to another mine.",
-                )
+    target_mine_id: uuid.UUID | None = None
+    target_is_demo = False
+    if att.entity_type == "incident":
+        inc = db.get(Incident, eid)
+        if inc is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Attachment parent record not found.")
+        if ctx.is_worker_only and inc.reported_by != ctx.user.id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this attachment.")
+        target_mine_id = inc.mine_id
+        target_is_demo = bool(inc.is_demo)
+    elif att.entity_type == "corrective_action":
+        ca = db.get(CorrectiveAction, eid)
+        if ca is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Attachment parent record not found.")
+        if (
+            (ctx.is_worker_only or ("site_supervisor" in ctx.role_codes and len(ctx.role_codes) == 1))
+            and ca.assigned_to != ctx.user.id
+        ):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this attachment.")
+        target_mine_id = ca.mine_id
+        target_is_demo = bool(ca.is_demo)
+    elif att.entity_type == "compliance":
+        rec = db.get(ComplianceRecord, eid)
+        if rec is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Attachment parent record not found.")
+        target_mine_id = rec.mine_id
+        target_is_demo = bool(rec.is_demo)
+    elif att.entity_type == "inspection":
+        insp = db.get(Inspection, eid)
+        if insp is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Attachment parent record not found.")
+        target_mine_id = insp.mine_id
+        target_is_demo = bool(insp.is_demo)
+    elif att.entity_type == "ai_detection":
+        ev = db.get(AIDetectionEvent, eid)
+        if ev is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Attachment parent record not found.")
+        target_mine_id = ev.mine_id
+        target_is_demo = bool(ev.is_demo)
+    else:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this attachment.")
+
+    if target_mine_id is None or ctx.user.mine_id is None or target_mine_id != ctx.user.mine_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Attachment belongs to another mine.",
+        )
+    if ctx.is_demo_user and not target_is_demo:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Demonstration accounts cannot access operational attachments.",
+        )
 
 
 ALLOWED_UPLOAD_ENTITY_TYPES: set[str] = {
@@ -113,10 +168,27 @@ async def upload_attachment(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Unsupported entity_type '{entity_type}'.",
         )
+    cleaned_entity_id = entity_id.strip() if entity_id and entity_id.strip() else None
+
+    if entity_type == "general" and cleaned_entity_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="General uploads cannot reference an entity_id.",
+        )
+
+    if not ctx.is_super_admin and entity_type in ENTITY_UPLOAD_PERMISSIONS:
+        allowed_perms = ENTITY_UPLOAD_PERMISSIONS[entity_type]
+        if not any(ctx.has_permission(p) for p in allowed_perms):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Not authorized to attach files for entity_type '{entity_type}'.",
+            )
+
     target_incident: Optional[Incident] = None
-    if entity_type == "incident" and entity_id:
+    canonical_entity_id: Optional[str] = None
+    if entity_type == "incident" and cleaned_entity_id:
         try:
-            inc_uuid = uuid.UUID(entity_id)
+            inc_uuid = uuid.UUID(cleaned_entity_id)
         except ValueError:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid incident entity_id.")
         target_incident = db.get(Incident, inc_uuid)
@@ -130,17 +202,52 @@ async def upload_attachment(
         if not ctx.is_super_admin:
             if ctx.is_worker_only and target_incident.reported_by != ctx.user.id:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot attach files to another worker's incident.")
-            if ctx.user.mine_id is not None and target_incident.mine_id != ctx.user.mine_id:
+            if ctx.user.mine_id is None or target_incident.mine_id != ctx.user.mine_id:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Incident belongs to another mine.")
-            allowed_upload_perms = (
-                "incidents:create",
-                "incidents:edit",
-                "incidents:investigate",
-                "incidents:verify",
-                "corrective_actions:submit_evidence",
-            )
-            if not any(ctx.has_permission(p) for p in allowed_upload_perms):
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to attach evidence to incidents.")
+            if ctx.is_demo_user and not target_incident.is_demo:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Demonstration accounts cannot attach files to operational incidents.")
+        canonical_entity_id = str(target_incident.id)
+    elif cleaned_entity_id and entity_type in {"corrective_action", "compliance", "inspection", "ai_detection"}:
+        try:
+            ent_uuid = uuid.UUID(cleaned_entity_id)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid {entity_type} entity_id.")
+        ent_mine_id: uuid.UUID | None = None
+        ent_is_demo = False
+        if entity_type == "corrective_action":
+            ca = db.get(CorrectiveAction, ent_uuid)
+            if ca is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target corrective action not found.")
+            if not ctx.is_super_admin and (ctx.is_worker_only or ("site_supervisor" in ctx.role_codes and len(ctx.role_codes) == 1)) and ca.assigned_to != ctx.user.id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot attach files to another user's corrective action.")
+            ent_mine_id = ca.mine_id
+            ent_is_demo = bool(ca.is_demo)
+        elif entity_type == "compliance":
+            rec = db.get(ComplianceRecord, ent_uuid)
+            if rec is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target compliance record not found.")
+            ent_mine_id = rec.mine_id
+            ent_is_demo = bool(rec.is_demo)
+        elif entity_type == "inspection":
+            insp = db.get(Inspection, ent_uuid)
+            if insp is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target inspection not found.")
+            if not ctx.is_super_admin and "site_supervisor" in ctx.role_codes and len(ctx.role_codes) == 1 and insp.inspector_id != ctx.user.id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Site supervisors can only attach files to inspections assigned to them.")
+            ent_mine_id = insp.mine_id
+            ent_is_demo = bool(insp.is_demo)
+        elif entity_type == "ai_detection":
+            ev = db.get(AIDetectionEvent, ent_uuid)
+            if ev is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target AI detection event not found.")
+            ent_mine_id = ev.mine_id
+            ent_is_demo = bool(ev.is_demo)
+        if not ctx.is_super_admin:
+            if ent_mine_id is None or ctx.user.mine_id is None or ent_mine_id != ctx.user.mine_id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Target entity belongs to another mine.")
+            if ctx.is_demo_user and not ent_is_demo:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Demonstration accounts cannot attach files to operational records.")
+        canonical_entity_id = str(ent_uuid)
 
     stored = await storage_service.save_upload(
         file,
@@ -150,7 +257,7 @@ async def upload_attachment(
     att = Attachment(
         uploaded_by=ctx.user.id,
         entity_type=entity_type,
-        entity_id=str(target_incident.id) if target_incident else entity_id,
+        entity_id=canonical_entity_id,
         original_filename=stored.original_filename,
         stored_path=stored.stored_path,
         content_type=stored.content_type,
@@ -218,19 +325,29 @@ def get_ai_media(
     if not filename or "/" in filename or "\\" in filename or ".." in filename:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid media filename.")
     rel_path = f"{folder}/{filename}"
-    if not ctx.is_super_admin and ctx.user.mine_id is not None:
-        ev = db.scalar(
-            select(AIDetectionEvent).where(
-                or_(
-                    AIDetectionEvent.media_path == rel_path,
-                    AIDetectionEvent.annotated_media_path == rel_path,
-                )
+    ev = db.scalar(
+        select(AIDetectionEvent).where(
+            or_(
+                AIDetectionEvent.media_path == rel_path,
+                AIDetectionEvent.annotated_media_path == rel_path,
             )
         )
-        if ev is not None and ev.mine_id != ctx.user.mine_id:
+    )
+    if ev is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="AI media is not linked to any detection event.",
+        )
+    if not ctx.is_super_admin:
+        if ctx.user.mine_id is None or ev.mine_id != ctx.user.mine_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="AI media belongs to another mine.",
+            )
+        if ctx.is_demo_user and not ev.is_demo:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Demonstration accounts cannot access operational AI media.",
             )
     path = storage_service.resolve_path(rel_path)
     return FileResponse(path=path)

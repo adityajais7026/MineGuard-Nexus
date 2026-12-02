@@ -182,12 +182,18 @@ def create_sensor(
     ctx: CurrentUserContext = Depends(require_permissions("environmental:manage_thresholds")),
     db: Session = Depends(get_db),
 ):
-    if db.get(Mine, payload.mine_id) is None:
+    mine_obj = db.get(Mine, payload.mine_id)
+    if mine_obj is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid mine_id.")
     if not ctx.is_super_admin and ctx.user.mine_id is not None and payload.mine_id != ctx.user.mine_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cannot register sensors for another mine.",
+        )
+    if ctx.is_demo_user and not mine_obj.is_demo:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Demonstration accounts cannot write to operational mines.",
         )
     if payload.location_id is not None:
         loc = db.get(MineLocation, payload.location_id)
@@ -211,9 +217,9 @@ def create_sensor(
         unit=payload.unit.strip(),
         mine_id=payload.mine_id,
         location_id=payload.location_id,
-        data_source=payload.data_source,
+        data_source="simulated" if (ctx.is_demo_user or mine_obj.is_demo) else payload.data_source,
         status=payload.status,
-        is_demo=False,
+        is_demo=bool(ctx.is_demo_user or mine_obj.is_demo),
     )
     db.add(sensor)
     db.flush()
@@ -509,6 +515,7 @@ async def ingest_reading(
     if not ctx.is_super_admin and ctx.user.mine_id is not None and sensor.mine_id != ctx.user.mine_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot ingest readings for another mine's sensor.")
 
+    is_simulated_reading = True if (ctx.is_demo_user or sensor.is_demo) else payload.is_simulated
     alert_level = _evaluate_alert_level(db, sensor.parameter_type, sensor.mine_id, payload.value)
     now = datetime.now(timezone.utc)
     reading = EnvironmentalReading(
@@ -519,7 +526,7 @@ async def ingest_reading(
         value=payload.value,
         unit=sensor.unit,
         alert_level=alert_level,
-        is_simulated=payload.is_simulated,
+        is_simulated=is_simulated_reading,
         source_protocol=payload.source_protocol,
         notes=payload.notes,
         recorded_at=now,
@@ -531,7 +538,7 @@ async def ingest_reading(
         officers = find_users_by_roles_and_mine(
             db, ["environmental_officer", "safety_officer", "mine_manager"], sensor.mine_id
         )
-        sim_tag = "[SIMULATED] " if payload.is_simulated else ""
+        sim_tag = "[SIMULATED] " if is_simulated_reading else ""
         await notify_users(
             db,
             user_ids=officers,
@@ -553,7 +560,7 @@ async def ingest_reading(
             "parameter_type": sensor.parameter_type,
             "value": payload.value,
             "alert_level": alert_level,
-            "is_simulated": payload.is_simulated,
+            "is_simulated": is_simulated_reading,
         },
     )
     db.commit()

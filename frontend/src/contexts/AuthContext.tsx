@@ -6,6 +6,7 @@ interface AuthContextValue {
   user: UserMe | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<UserMe>;
+  demoLogin: (role: string) => Promise<UserMe>;
   register: (payload: {
     email: string;
     password: string;
@@ -55,6 +56,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return res.data.user;
   };
 
+  const demoLogin = async (role: string): Promise<UserMe> => {
+    const res = await api.post<TokenResponse>('/auth/demo-login', { role });
+    storeTokens(res.data.access_token, res.data.refresh_token);
+    setUser(res.data.user);
+    return res.data.user;
+  };
+
   const register = async (payload: {
     email: string;
     password: string;
@@ -99,7 +107,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, refreshProfile, hasPermission, hasRole }}>
+    <AuthContext.Provider value={{ user, loading, login, demoLogin, register, logout, refreshProfile, hasPermission, hasRole }}>
       {children}
     </AuthContext.Provider>
   );

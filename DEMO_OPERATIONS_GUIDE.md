@@ -105,14 +105,15 @@ Expected exit code: `0`, with `"verified": true`, `"deficits": {}`, and all 7 ac
 
 ---
 
-## 4. Controlled "Try Demo Accounts" Login Panel
+## 4. Controlled "Try Demo Account" Login Panel (6 Non-Privileged Roles)
 
-The `/login` page queries `GET /api/v1/auth/demo-config`:
+The `/login` page queries `GET /api/v1/auth/demo-config` and authenticates one-click role logins through `POST /api/v1/auth/demo-login`:
 
-- **Default Production Setting (`ENABLE_DEMO_LOGIN_PANEL=false`):** Endpoint returns `{"enabled": false, "accounts": []}`. No demonstration panel or demo badges appear on `/login`.
-- **Demonstration Setting (`ENABLE_DEMO_LOGIN_PANEL=true` on Render):** Displays a `DEMO ENVIRONMENT` badge and a role selector panel listing active `@mineguard.demo` emails and operational scopes.
-  - Clicking a role **autofills only the email field** and focuses the password input.
-  - It **never** auto-submits and **never** transmits or embeds passwords.
+- **Default Production Setting (`ENABLE_DEMO_LOGIN_PANEL=false`):** `GET /api/v1/auth/demo-config` returns `{"enabled": false, "label": null, "notice": null, "accounts": []}` and `POST /api/v1/auth/demo-login` returns `403 Forbidden`. No demonstration panel appears on `/login`.
+- **Demonstration Setting (`ENABLE_DEMO_LOGIN_PANEL=true` on Render):** Displays the mandatory `DEMO ENVIRONMENT` notice and 6 role cards (**Mine Manager**, **Safety Officer**, **Environmental Officer**, **Compliance Officer**, **Site Supervisor**, **Worker**).
+  - Clicking **Login as [Role]** authenticates via `POST /api/v1/auth/demo-login`, issuing standard JWT access & refresh tokens with full RBAC, strict demo-mine isolation, and `demo_user_login` audit logging.
+  - **Super Administrator (`admin@mineguard.demo`) is strictly excluded** from both `demo-config` and `demo-login` (`403 Forbidden`) and remains private via standard email/password login.
+  - No passwords, hashes, or secrets are ever exposed in frontend code, public APIs, or logs.
   - Revert `ENABLE_DEMO_LOGIN_PANEL=false` on Render once live demonstrations conclude.
 
 ---

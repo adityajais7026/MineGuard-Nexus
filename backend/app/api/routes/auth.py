@@ -19,9 +19,10 @@ from app.core.security import (
     validate_password_strength,
     verify_password,
 )
-from app.core.seed import DEMO_ROLE_DIRECTORY, seed_rbac
+from app.core.seed import DEMO_EMP_PREFIX, DEMO_ROLE_DIRECTORY, seed_rbac
 from app.models import Department, Mine, RefreshToken, Role, User, UserRole, Worker
 from app.schemas.auth import (
+    DemoLoginRequest,
     LoginRequest,
     LogoutRequest,
     RefreshRequest,
@@ -363,37 +364,160 @@ def list_public_mines(db: Session = Depends(get_db)):
     }
 
 
+PUBLIC_DEMO_LOGIN_META: dict[str, dict[str, str]] = {
+    "mine_manager": {
+        "label": "Mine Manager",
+        "description": "Oversee mine-wide KPIs, approvals, escalations, and departmental governance.",
+    },
+    "safety_officer": {
+        "label": "Safety Officer",
+        "description": "Review AI safety vision alerts, investigate incidents, and verify safety fixes.",
+    },
+    "environmental_officer": {
+        "label": "Environmental Officer",
+        "description": "Monitor gas & dust telemetry, acknowledge threshold breaches, and manage limits.",
+    },
+    "compliance_officer": {
+        "label": "Compliance Officer",
+        "description": "Track statutory filings, schedule inspections, and review compliance evidence.",
+    },
+    "site_supervisor": {
+        "label": "Site Supervisor",
+        "description": "Triage worker hazards, conduct zone inspections, and submit task evidence.",
+    },
+    "worker": {
+        "label": "Worker",
+        "description": "Report field hazards, track personal safety reports, and complete assigned tasks.",
+    },
+}
+
+# Strict allowlist for public demo-login: Super Admin is NEVER permitted here.
+PUBLIC_DEMO_ROLE_EMAILS: dict[str, str] = {
+    entry["role"]: entry["email"]
+    for entry in DEMO_ROLE_DIRECTORY
+    if entry["role"] in PUBLIC_DEMO_LOGIN_META
+}
+
+DEMO_ENVIRONMENT_NOTICE = (
+    "Demo Environment — You are accessing simulated mining operations data. "
+    "Changes may be visible to other demo users."
+)
+
+
 @router.get("/demo-config")
 def get_demo_login_config(db: Session = Depends(get_db)):
-    """Controlled demo role selector metadata (NEVER exposes passwords or secrets)."""
+    """Controlled public demo-role directory (NEVER exposes Super Admin, passwords, or secrets)."""
     settings = get_settings()
     if not settings.ENABLE_DEMO_LOGIN_PANEL:
-        return {"enabled": False, "label": None, "accounts": []}
+        return {"enabled": False, "label": None, "notice": None, "accounts": []}
 
-    emails = [entry["email"] for entry in DEMO_ROLE_DIRECTORY]
+    emails = list(PUBLIC_DEMO_ROLE_EMAILS.values())
     existing_users = {
         u.email: u
-        for u in db.scalars(select(User).where(User.email.in_(emails))).all()
+        for u in db.scalars(
+            select(User).options(selectinload(User.mine), selectinload(User.roles)).where(User.email.in_(emails))
+        ).all()
     }
     accounts = []
     for entry in DEMO_ROLE_DIRECTORY:
+        role_code = entry["role"]
+        if role_code not in PUBLIC_DEMO_ROLE_EMAILS:
+            continue  # Explicitly exclude super_admin from public demo directory
         user_row = existing_users.get(entry["email"])
         if user_row is None or user_row.status != "active":
             continue
+        if user_row.mine is None or not user_row.mine.is_demo:
+            continue
+        actual_roles = {r.code for r in user_row.roles}
+        if "super_admin" in actual_roles or actual_roles != {role_code}:
+            continue
+        meta = PUBLIC_DEMO_LOGIN_META[role_code]
         accounts.append(
             {
-                "role": entry["role"],
-                "label": entry["label"],
-                "email": entry["email"],
+                "role": role_code,
+                "label": meta["label"],
+                "description": meta["description"],
                 "scope": entry["scope"],
             }
         )
     return {
         "enabled": True,
         "label": "DEMO ENVIRONMENT",
-        "credential_notice": (
-            "Select a demonstration role to autofill its email address. "
-            "Unique Argon2id passwords are provisioned separately via the secure CLI handover procedure."
-        ),
+        "notice": DEMO_ENVIRONMENT_NOTICE,
         "accounts": accounts,
     }
+
+
+@router.post("/demo-login", response_model=TokenResponse)
+def demo_login(
+    payload: DemoLoginRequest,
+    request: Request,
+    _: None = Depends(rate_limit_auth),
+    db: Session = Depends(get_db),
+):
+    """Authenticate strictly as one of the 6 non-privileged demonstration accounts (NEVER Super Admin or real users)."""
+    settings = get_settings()
+    if not settings.ENABLE_DEMO_LOGIN_PANEL:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public demonstration login is disabled in this environment.",
+        )
+
+    role_code = payload.role.strip().lower()
+    if role_code == "super_admin" or role_code not in PUBLIC_DEMO_ROLE_EMAILS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Selected role is not permitted for public demonstration login.",
+        )
+
+    target_email = PUBLIC_DEMO_ROLE_EMAILS[role_code]
+    stmt = (
+        select(User)
+        .options(
+            selectinload(User.roles).selectinload(Role.permissions),
+            selectinload(User.mine),
+            selectinload(User.department),
+            selectinload(User.assigned_location),
+        )
+        .where(User.email == target_email)
+    )
+    user = db.scalar(stmt)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Demonstration account is not provisioned in this environment.",
+        )
+    if user.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This demonstration account is currently disabled.",
+        )
+
+    # Defense-in-depth invariants: verify designated demo metadata, demo mine binding, and zero privilege escalation
+    emp_code = (user.employee_code or "").upper()
+    role_codes = {r.code for r in user.roles}
+    if (
+        not emp_code.startswith(DEMO_EMP_PREFIX)
+        or user.mine is None
+        or not user.mine.is_demo
+        or "super_admin" in role_codes
+        or role_codes != {role_code}
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account failed demonstration isolation verification.",
+        )
+
+    user.last_login_at = datetime.now(timezone.utc)
+    tokens = _issue_tokens(db, user)
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="demo_user_login",
+        entity_type="user",
+        entity_id=str(user.id),
+        metadata={"role": role_code, "via": "demo_login"},
+        ip_address=get_client_ip(request),
+    )
+    db.commit()
+    return tokens

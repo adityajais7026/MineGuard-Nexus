@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import CurrentUserContext, require_permissions
+from app.api.deps import CurrentUserContext, ensure_demo_target_user, require_permissions
 from app.core.database import get_db
 from app.models import (
     Attachment,
@@ -97,7 +97,10 @@ def list_requirements(
     ctx: CurrentUserContext = Depends(require_permissions("compliance:view")),
     db: Session = Depends(get_db),
 ):
-    rows = db.scalars(select(ComplianceRequirement).order_by(ComplianceRequirement.code)).all()
+    stmt = select(ComplianceRequirement)
+    if ctx.is_demo_user and not ctx.is_super_admin:
+        stmt = stmt.where(ComplianceRequirement.code.ilike("DEMO-%"))
+    rows = db.scalars(stmt.order_by(ComplianceRequirement.code)).all()
     return [
         {
             "id": str(r.id),
@@ -120,6 +123,8 @@ def create_requirement(
     db: Session = Depends(get_db),
 ):
     code = payload.code.strip().upper()
+    if ctx.is_demo_user and not ctx.is_super_admin and not code.startswith("DEMO-"):
+        code = f"DEMO-{code}"[:50]
     if db.scalar(select(ComplianceRequirement).where(ComplianceRequirement.code == code)) is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Requirement code already exists.")
 
@@ -212,10 +217,18 @@ async def create_record(
     req = db.get(ComplianceRequirement, payload.requirement_id)
     if req is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid requirement_id.")
-    if db.get(Mine, payload.mine_id) is None:
+    if ctx.is_demo_user and not ctx.is_super_admin and not req.code.upper().startswith("DEMO-"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Demonstration accounts can only reference DEMO-prefixed compliance requirements.",
+        )
+    mine_obj = db.get(Mine, payload.mine_id)
+    if mine_obj is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid mine_id.")
     if not ctx.is_super_admin and ctx.user.mine_id is not None and payload.mine_id != ctx.user.mine_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot create compliance records for another mine.")
+    if ctx.is_demo_user and not mine_obj.is_demo:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Demonstration accounts cannot write to operational mines.")
 
     if payload.department_id is not None:
         dept = db.get(Department, payload.department_id)
@@ -229,6 +242,7 @@ async def create_record(
         officer = db.get(User, payload.responsible_officer_id)
         if officer is None or officer.status != "active":
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or inactive responsible officer.")
+        ensure_demo_target_user(ctx, officer)
         if officer.mine_id is not None and officer.mine_id != payload.mine_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -244,7 +258,7 @@ async def create_record(
         next_review_date=payload.next_review_date,
         expiry_date=payload.expiry_date,
         remarks=payload.remarks.strip() if payload.remarks else None,
-        is_demo=False,
+        is_demo=bool(ctx.is_demo_user or mine_obj.is_demo),
     )
     db.add(rec)
     db.flush()
@@ -331,8 +345,19 @@ async def submit_compliance_evidence(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Compliance record not found.")
     if not ctx.is_super_admin and ctx.user.mine_id is not None and rec.mine_id != ctx.user.mine_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot submit evidence for another mine.")
-    if payload.attachment_id and db.get(Attachment, payload.attachment_id) is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Attachment not found.")
+    if payload.attachment_id:
+        att = db.get(Attachment, payload.attachment_id)
+        if att is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Attachment not found.")
+        if not ctx.is_super_admin and att.uploaded_by != ctx.user.id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot attach another user's upload.")
+        if att.entity_type != "compliance" or (att.entity_id is not None and att.entity_id != str(rec.id)):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Attachment is linked to another record or is not a compliance upload.",
+            )
+        if att.entity_id is None:
+            att.entity_id = str(rec.id)
 
     ev = ComplianceEvidence(
         compliance_record_id=rec.id,
@@ -402,6 +427,7 @@ async def review_compliance_record(
             assignee = db.get(User, assignee_id)
             if assignee is None or assignee.status != "active":
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or inactive corrective action assignee.")
+            ensure_demo_target_user(ctx, assignee)
             if assignee.mine_id is not None and assignee.mine_id != rec.mine_id:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,

@@ -8,7 +8,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.ai.detector import infer_incident_category_from_detections, safety_detector
-from app.api.deps import CurrentUserContext, require_permissions
+from app.api.deps import CurrentUserContext, ensure_demo_target_user, require_permissions
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.models import AIDetectionEvent, Incident, IncidentAssignment, IncidentHistory, Mine, MineLocation, User
@@ -216,10 +216,13 @@ async def analyze_safety_media(
     ctx: CurrentUserContext = Depends(require_permissions("ai_monitoring:upload")),
     db: Session = Depends(get_db),
 ):
-    if db.get(Mine, mine_id) is None:
+    mine_obj = db.get(Mine, mine_id)
+    if mine_obj is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid mine_id.")
     if not ctx.is_super_admin and ctx.user.mine_id is not None and mine_id != ctx.user.mine_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot upload AI media for another mine.")
+    if ctx.is_demo_user and not mine_obj.is_demo:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Demonstration accounts cannot write to operational mines.")
     if location_id is not None:
         loc = db.get(MineLocation, location_id)
         if loc is None or loc.mine_id != mine_id:
@@ -325,7 +328,7 @@ async def analyze_safety_media(
         violation_summary=result.violation_summary,
         max_confidence=result.max_confidence,
         review_status="pending_review",
-        is_demo=False,
+        is_demo=bool(ctx.is_demo_user or mine_obj.is_demo),
     )
     db.add(event)
     db.flush()
@@ -403,6 +406,7 @@ async def review_detection_event(
         assignee = db.get(User, payload.assigned_to)
         if assignee is None or assignee.status != "active":
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or inactive assignee.")
+        ensure_demo_target_user(ctx, assignee)
         if assignee.mine_id is not None and assignee.mine_id != event.mine_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

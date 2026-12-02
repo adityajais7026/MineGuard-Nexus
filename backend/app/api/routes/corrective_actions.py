@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import CurrentUserContext, require_permissions
+from app.api.deps import CurrentUserContext, ensure_demo_target_user, require_permissions
 from app.core.database import get_db
 from app.models import (
     Attachment,
@@ -176,10 +176,13 @@ async def create_corrective_action(
     ctx: CurrentUserContext = Depends(require_permissions("corrective_actions:create")),
     db: Session = Depends(get_db),
 ):
-    if db.get(Mine, payload.mine_id) is None:
+    mine_obj = db.get(Mine, payload.mine_id)
+    if mine_obj is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid mine_id.")
     if not ctx.is_super_admin and ctx.user.mine_id and payload.mine_id != ctx.user.mine_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot assign actions to another mine.")
+    if ctx.is_demo_user and not mine_obj.is_demo:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Demonstration accounts cannot write to operational mines.")
 
     if payload.department_id is not None:
         dept = db.get(Department, payload.department_id)
@@ -192,6 +195,7 @@ async def create_corrective_action(
     assignee = db.get(User, payload.assigned_to)
     if assignee is None or assignee.status != "active":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or inactive assignee.")
+    ensure_demo_target_user(ctx, assignee)
     if assignee.mine_id is not None and assignee.mine_id != payload.mine_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -239,7 +243,7 @@ async def create_corrective_action(
         priority=payload.priority,
         status="assigned",
         due_date=payload.due_date,
-        is_demo=False,
+        is_demo=bool(ctx.is_demo_user or mine_obj.is_demo),
     )
     db.add(ca)
     db.flush()
@@ -299,8 +303,19 @@ async def submit_action_progress(
     if ca.status in {"verified", "closed"}:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Action is already verified and closed.")
 
-    if payload.attachment_id and db.get(Attachment, payload.attachment_id) is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Attachment not found.")
+    if payload.attachment_id:
+        att = db.get(Attachment, payload.attachment_id)
+        if att is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Attachment not found.")
+        if not ctx.is_super_admin and att.uploaded_by != ctx.user.id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot attach another user's upload.")
+        if att.entity_type != "corrective_action" or (att.entity_id is not None and att.entity_id != str(ca.id)):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Attachment is linked to another record or is not a corrective action upload.",
+            )
+        if att.entity_id is None:
+            att.entity_id = str(ca.id)
 
     prev_status = ca.status
     ca.status = payload.status

@@ -7,9 +7,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import CurrentUserContext, require_permissions
+from app.api.deps import CurrentUserContext, ensure_demo_target_user, require_permissions
 from app.core.database import get_db
 from app.models import (
+    AIDetectionEvent,
     Attachment,
     CorrectiveAction,
     Department,
@@ -283,10 +284,13 @@ async def create_incident(
     ctx: CurrentUserContext = Depends(require_permissions("incidents:create")),
     db: Session = Depends(get_db),
 ):
-    if db.get(Mine, payload.mine_id) is None:
+    mine_obj = db.get(Mine, payload.mine_id)
+    if mine_obj is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid mine_id.")
     if not ctx.is_super_admin and ctx.user.mine_id and payload.mine_id != ctx.user.mine_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot report incidents for another mine.")
+    if ctx.is_demo_user and not mine_obj.is_demo:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Demonstration accounts cannot write to operational mines.")
 
     target_dept_id = payload.department_id
     if target_dept_id is None and ctx.user.mine_id == payload.mine_id:
@@ -308,6 +312,24 @@ async def create_incident(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid location_id or location does not belong to the specified mine.",
+            )
+
+    if payload.ai_detection_event_id is not None:
+        ai_ev = db.get(AIDetectionEvent, payload.ai_detection_event_id)
+        if ai_ev is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid ai_detection_event_id.",
+            )
+        if ai_ev.mine_id != payload.mine_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="AI detection event belongs to a different mine.",
+            )
+        if ctx.is_demo_user and not ctx.is_super_admin and not ai_ev.is_demo:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Demonstration accounts can only reference demonstration AI detection events.",
             )
 
     staged_attachments: list[Attachment] = []
@@ -339,7 +361,7 @@ async def create_incident(
         location_id=target_loc_id,
         reported_by=ctx.user.id,
         ai_detection_event_id=payload.ai_detection_event_id,
-        is_demo=False,
+        is_demo=bool(ctx.is_demo_user or mine_obj.is_demo),
     )
     db.add(inc)
     db.flush()
@@ -553,6 +575,7 @@ async def assign_incident(
     assignee = db.get(User, payload.assigned_to)
     if assignee is None or assignee.status != "active":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or inactive assignee.")
+    ensure_demo_target_user(ctx, assignee)
     if assignee.mine_id is not None and assignee.mine_id != inc.mine_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

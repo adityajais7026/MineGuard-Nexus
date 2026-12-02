@@ -2,10 +2,10 @@ from typing import Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import CurrentUserContext, get_current_user_ctx, require_permissions
+from app.api.deps import CurrentUserContext, get_current_user_ctx, is_demo_user, require_permissions
 from app.core.database import get_db
 from app.core.rbac import PRIVILEGED_ROLES
 from app.core.security import hash_password, validate_password_strength
@@ -515,13 +515,25 @@ def list_assignable_users(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to enumerate assignable personnel.")
     stmt = (
         select(User)
-        .options(selectinload(User.roles))
+        .options(selectinload(User.roles), selectinload(User.mine))
         .where(User.status == "active")
         .order_by(User.full_name)
     )
-    if not ctx.is_super_admin and ctx.user.mine_id:
+    if ctx.is_demo_user and not ctx.is_super_admin:
+        # Strict demo isolation: demo accounts only see demo personnel in their own demo mine (never real Super Admins)
+        stmt = stmt.where(
+            User.mine_id == ctx.user.mine_id,
+            or_(
+                User.email.ilike("%@mineguard.demo"),
+                User.email.ilike("%@demo.mineguard.example.com"),
+                User.employee_code.ilike("DEMO-EMP-%"),
+            ),
+        )
+    elif not ctx.is_super_admin and ctx.user.mine_id:
         stmt = stmt.where((User.mine_id == ctx.user.mine_id) | (User.mine_id.is_(None)))
     rows = db.scalars(stmt).all()
+    if ctx.is_demo_user and not ctx.is_super_admin:
+        rows = [u for u in rows if is_demo_user(u)]
     return [
         {
             "id": str(u.id),
