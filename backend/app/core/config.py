@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     AI_MODEL_PATH: str = "yolov8n.onnx"
     AI_PPE_MODEL_PATH: str = ""
     AI_PPE_CLASSES: str = ""
+    AI_DEFAULT_REQUIRED_PPE: str = "helmet,vest"
     AI_MODEL_URL: str = ""
     AI_MODEL_SHA256: str = ""
     AI_MODEL_LICENSE: str = ""

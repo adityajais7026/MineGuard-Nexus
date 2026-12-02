@@ -299,3 +299,68 @@ test('SafetyViolationAnalysisPanel renders supported violation, uncertain review
     await cleanup();
   }
 });
+
+test('RequiredPpeRulesSelector allows only supported PPE classes and clearly disables unsupported categories', async () => {
+  const { mod, cleanup } = await importVirtualModule(`
+    export { RequiredPpeRulesSelector, SafetyViolationAnalysisPanel } from '@/components/ai/SafetyViolationAnalysisPanel';
+    export { extractErrorMessage } from '@/api/client';
+  `);
+  try {
+    const { RequiredPpeRulesSelector, SafetyViolationAnalysisPanel, extractErrorMessage } = mod;
+    const html = renderToStaticMarkup(
+      React.createElement(RequiredPpeRulesSelector, {
+        categories: [
+          { key: 'helmet', label: 'Safety Helmet / Hardhat', supported: true, positive_supported: true, negative_supported: true, default_required: true },
+          { key: 'vest', label: 'High-Visibility Safety Vest', supported: true, positive_supported: true, negative_supported: true, default_required: true },
+          { key: 'mask', label: 'Respiratory Mask / Respirator', supported: true, positive_supported: true, negative_supported: true, default_required: false, optional_by_default: true },
+          { key: 'gloves', label: 'Protective Safety Gloves', supported: false, positive_supported: false, negative_supported: false, default_required: false, unsupported_reason: 'Not detected by active model (ppe-yolo26s.onnx)' },
+          { key: 'boots', label: 'Safety Boots / Safety Shoes', supported: false, positive_supported: false, negative_supported: false, default_required: false, unsupported_reason: 'Not detected by active model (ppe-yolo26s.onnx)' },
+        ],
+        selected: ['helmet', 'vest'],
+        onToggle: () => {},
+      }),
+    );
+
+    assert.match(html, /data-ppe-category="helmet" data-ppe-supported="true"/);
+    assert.match(html, /data-ppe-category="mask" data-ppe-supported="true"/);
+    assert.match(html, /Optional/);
+    assert.match(html, /data-ppe-category="gloves" data-ppe-supported="false"/);
+    assert.match(html, /data-ppe-category="boots" data-ppe-supported="false"/);
+    assert.match(html, /Unsupported/);
+
+    // Panel renders evaluated rules, optional skipped categories, and unsupported categories transparently
+    const scopeHtml = renderToStaticMarkup(
+      React.createElement(SafetyViolationAnalysisPanel, {
+        detectionsCount: 3,
+        sourceType: 'image_upload',
+        analysis: {
+          schema_version: '1.0',
+          overall_status: 'no_violations_detected',
+          summary: 'No violations detected by the model.',
+          disclaimer: 'Does not certify the scene is completely safe.',
+          supported_violation_count: 0,
+          manual_review_count: 0,
+          detected_object_counts: { Person: 1, Hardhat: 1, 'Safety Vest': 1 },
+          confidence_threshold_used: 0.35,
+          strong_confidence_floor: 0.55,
+          frames_sampled: 1,
+          required_ppe_evaluated: ['helmet', 'vest'],
+          optional_ppe_not_required: ['mask'],
+          unsupported_ppe_categories: ['gloves', 'boots', 'goggles'],
+          findings: [],
+        },
+      }),
+    );
+    assert.match(scopeHtml, /data-analysis-ppe-scope="true"/);
+    assert.match(scopeHtml, /Safety Helmet \/ Hardhat, High-Visibility Safety Vest/);
+    assert.match(scopeHtml, /Optional \(not required\): Respiratory Mask \/ Respirator/);
+    assert.match(scopeHtml, /Not detected by model:/);
+    assert.match(scopeHtml, /Protective Safety Gloves/);
+
+    // Timeout Axios error produces clear user-facing timeout message
+    const timeoutErr = { isAxiosError: true, code: 'ECONNABORTED', message: 'timeout of 60000ms exceeded' };
+    assert.match(extractErrorMessage(timeoutErr), /timed out/i);
+  } finally {
+    await cleanup();
+  }
+});

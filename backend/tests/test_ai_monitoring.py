@@ -1032,3 +1032,167 @@ def test_no_detections_valid_result_camera_validation_legacy_rows_and_single_mod
         det._get_engine()
         det._get_engine()
         assert load_calls == 1
+
+
+def test_ppe_rules_unsupported_categories_mask_opt_in_and_oversized_upload(ai_env, monkeypatch):
+    """Verify exact 10-class PPE mapping, unsupported-category rejection, opt-in mask rules, and 413 oversized uploads."""
+    client = ai_env["client"]
+    h = ai_env["headers"]
+    ids = ai_env["ids"]
+
+    ppe_classes = [
+        "Hardhat",
+        "Mask",
+        "NO-Hardhat",
+        "NO-Mask",
+        "NO-Safety Vest",
+        "Person",
+        "Safety Cone",
+        "Safety Vest",
+        "machinery",
+        "vehicle",
+    ]
+    monkeypatch.setattr(
+        safety_detector,
+        "_get_engine",
+        lambda: ("opencv_dnn_onnx", "ppe-yolo26s.onnx", True, ppe_classes, ppe_classes),
+    )
+    monkeypatch.setattr(
+        detector_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            AI_MODEL_PATH="yolov8n.onnx",
+            AI_PPE_MODEL_PATH="ppe-yolo26s.onnx",
+            AI_PPE_CLASSES=",".join(ppe_classes),
+            AI_DEFAULT_REQUIRED_PPE="helmet,vest",
+            AI_MODEL_LICENSE="AGPL-3.0 (VoxDroid/ppe-guard v2.0.1)",
+            AI_CONFIDENCE_THRESHOLD=0.35,
+            AI_DEDUP_WINDOW_SECONDS=300,
+            MAX_UPLOAD_SIZE_MB=25,
+        ),
+    )
+
+    # 1. Model metadata truthfully discloses supported (helmet, vest, mask) vs unsupported (gloves, boots, goggles)
+    meta = client.get("/api/v1/ai-monitoring/model-info", headers=h["safety_officer"])
+    assert meta.status_code == 200
+    caps = meta.json()["capabilities"]
+    assert caps["supported_ppe_categories"] == ["helmet", "vest", "mask"]
+    assert caps["unsupported_ppe_categories"] == ["gloves", "boots", "goggles"]
+    assert caps["default_required_ppe"] == ["helmet", "vest"]
+    assert "does not detect" in meta.json()["limitations_notice"].lower()
+
+    # 2. Requesting unsupported PPE category (gloves / boots) is rejected with 400
+    bad_rule = client.post(
+        "/api/v1/ai-monitoring/analyze",
+        data={"mine_id": ids["m1"], "location_id": ids["l1"], "required_ppe": "helmet,gloves"},
+        files={"file": ("worker.jpg", _make_synthetic_jpeg(11), "image/jpeg")},
+        headers=h["safety_officer"],
+    )
+    assert bad_rule.status_code == 400
+    assert "gloves" in bad_rule.json()["detail"].lower()
+    assert "not supported" in bad_rule.json()["detail"].lower()
+
+    # 3. Compliant worker with Hardhat + Safety Vest + NO-Mask:
+    #    - Default required PPE (helmet,vest) produces ZERO noisy mask alerts and returns no_violations_detected
+    #    - Explicit opt-in required_ppe=helmet,vest,mask flags ppe_missing_mask and bypasses stale dedup
+    def _ppe_infer(image_bgr, _thr, is_ppe=False, custom_classes=None, frame_index=None):
+        dets = [
+            {"class_name": "Person", "confidence": 0.93, "bbox": {"x1": 60.0, "y1": 30.0, "x2": 220.0, "y2": 300.0}},
+            {"class_name": "Hardhat", "confidence": 0.90, "bbox": {"x1": 95.0, "y1": 30.0, "x2": 180.0, "y2": 85.0}},
+            {"class_name": "Safety Vest", "confidence": 0.91, "bbox": {"x1": 80.0, "y1": 95.0, "x2": 200.0, "y2": 205.0}},
+            {"class_name": "NO-Mask", "confidence": 0.86, "bbox": {"x1": 115.0, "y1": 75.0, "x2": 165.0, "y2": 105.0}},
+        ]
+        return dets, image_bgr.copy()
+
+    monkeypatch.setattr(safety_detector, "_infer_bgr_onnx", _ppe_infer)
+    img_bytes = _make_synthetic_jpeg(12)
+
+    r_default = client.post(
+        "/api/v1/ai-monitoring/analyze",
+        data={"mine_id": ids["m1"], "location_id": ids["l1"], "camera_label": "CAM-PPE-01"},
+        files={"file": ("worker_ok.jpg", img_bytes, "image/jpeg")},
+        headers=h["safety_officer"],
+    )
+    assert r_default.status_code == 201, r_default.text
+    b_def = r_default.json()
+    assert b_def["inference_status"] == "completed_with_detections"
+    an_def = b_def["event"]["violation_analysis"]
+    assert an_def["required_ppe_evaluated"] == ["helmet", "vest"]
+    assert an_def["optional_ppe_not_required"] == ["mask"]
+    assert an_def["unsupported_ppe_categories"] == ["gloves", "boots", "goggles"]
+    assert an_def["overall_status"] == "no_violations_detected"
+    assert an_def["findings"] == []
+    # Raw NO-Mask detection is preserved honestly in detections
+    assert "NO-Mask" in b_def["event"]["detected_classes"]
+
+    r_mask_on = client.post(
+        "/api/v1/ai-monitoring/analyze",
+        data={
+            "mine_id": ids["m1"],
+            "location_id": ids["l1"],
+            "camera_label": "CAM-PPE-01",
+            "required_ppe": "helmet,vest,mask",
+        },
+        files={"file": ("worker_ok.jpg", img_bytes, "image/jpeg")},
+        headers=h["safety_officer"],
+    )
+    assert r_mask_on.status_code == 201, r_mask_on.text
+    assert r_mask_on.json()["deduplicated"] is False
+    an_mask = r_mask_on.json()["event"]["violation_analysis"]
+    assert an_mask["required_ppe_evaluated"] == ["helmet", "vest", "mask"]
+    assert an_mask["overall_status"] == "violations_flagged"
+    assert any(f["rule_code"] == "ppe_missing_mask" for f in an_mask["findings"])
+
+    # 4. Oversized file exceeding MAX_UPLOAD_SIZE_MB rejected with HTTP 413
+    monkeypatch.setattr(storage_service.settings, "MAX_UPLOAD_SIZE_MB", 1)
+    oversized_jpg = b"\xff\xd8\xff\xe0" + (b"\x00" * (1024 * 1024 + 128))
+    r_big = client.post(
+        "/api/v1/ai-monitoring/analyze",
+        data={"mine_id": ids["m1"]},
+        files={"file": ("huge.jpg", oversized_jpg, "image/jpeg")},
+        headers=h["safety_officer"],
+    )
+    assert r_big.status_code == 413
+    assert "exceeds maximum allowed size" in r_big.json()["detail"].lower()
+
+
+def test_batched_nms_preserves_overlapping_person_and_ppe_and_https_redirect_guard():
+    """Verify class-aware NMS preserves overlapping Person + NO-Safety Vest boxes and provisioner blocks HTTP redirects."""
+    # 1. Construct synthetic YOLO output tensor where Person (id=5) and NO-Safety Vest (id=4) overlap with IoU > 0.6
+    #    Class-agnostic NMSBoxes would delete NO-Safety Vest; class-aware NMSBoxesBatched keeps BOTH.
+    det = SafetyVisionDetector()
+    classes = [
+        "Hardhat", "Mask", "NO-Hardhat", "NO-Mask", "NO-Safety Vest",
+        "Person", "Safety Cone", "Safety Vest", "machinery", "vehicle",
+    ]
+    fake_out = np.zeros((1, 4 + len(classes), 20), dtype=np.float32)
+    # Anchor 0: Person at [100..260, 80..400] -> cx=180, cy=240, w=160, h=320, conf=0.92
+    fake_out[0, 0:4, 0] = [180.0, 240.0, 160.0, 320.0]
+    fake_out[0, 4 + 5, 0] = 0.92
+    # Anchor 1: NO-Safety Vest at [108..252, 120..380] -> cx=180, cy=250, w=144, h=260, conf=0.84 (IoU with Person ~0.73)
+    fake_out[0, 0:4, 1] = [180.0, 250.0, 144.0, 260.0]
+    fake_out[0, 4 + 4, 1] = 0.84
+
+    class _StubNet:
+        def setInput(self, _blob):
+            return None
+
+        def forward(self):
+            return fake_out
+
+    det._onnx_net = _StubNet()
+    frame = np.zeros((640, 640, 3), dtype=np.uint8)
+    dets, _annotated = det._infer_bgr_onnx(frame, 0.35, is_ppe=True, custom_classes=classes)
+    names = {d["class_name"] for d in dets}
+    assert "Person" in names
+    assert "NO-Safety Vest" in names
+    assert infer_incident_category_from_detections(["NO-Safety Vest"], True) == "ppe_violation"
+
+    # 2. HTTPS-only redirect handler blocks HTTP downgrade and URL sanitizer strips query tokens
+    handler = provision_mod._HTTPSOnlyRedirectHandler()
+    with pytest.raises(ValueError, match="non-HTTPS"):
+        handler.redirect_request(None, None, 302, "Found", {}, "http://downgrade.example.com/model.onnx")
+    assert (
+        provision_mod._sanitize_url_for_log("https://r2.example.com/weights/ppe.onnx?X-Amz-Signature=secret123")
+        == "https://r2.example.com/weights/ppe.onnx"
+    )

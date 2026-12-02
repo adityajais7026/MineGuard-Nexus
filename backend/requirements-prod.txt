@@ -1,5 +1,5 @@
 # Lean production runtime dependencies for MineGuard Nexus API (Docker / Render)
-# Executes real YOLOv8n ONNX inference via OpenCV DNN without heavy PyTorch wheels.
+# Executes real ONNX PPE/object inference via OpenCV DNN without heavy PyTorch wheels.
 # For local development, pytest, or optional PyTorch (.pt) PPE weights, use requirements.txt.
 fastapi>=0.115.0,<1.0.0
 uvicorn[standard]>=0.32.0
@@ -15,4 +15,5 @@ python-multipart>=0.0.18
 fpdf2>=2.8.0
 pillow>=11.0.0
 numpy>=1.26.0,<3.0.0
-opencv-python-headless>=4.10.0
+# OpenCV >= 4.11.0 required for YOLO26s ONNX attention operators (MatMul/Softmax); verified on 5.1.0.95.
+opencv-python-headless>=4.11.0

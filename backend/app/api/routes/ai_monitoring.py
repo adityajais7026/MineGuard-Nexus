@@ -16,7 +16,11 @@ from app.ai.detector import (
     infer_incident_category_from_detections,
     safety_detector,
 )
-from app.ai.violation_analyzer import analyze_safety_violations, sync_analysis_review_status
+from app.ai.violation_analyzer import (
+    analyze_safety_violations,
+    sync_analysis_review_status,
+    validate_required_ppe,
+)
 from app.api.deps import CurrentUserContext, ensure_demo_target_user, require_permissions
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -86,10 +90,18 @@ def _resolve_violation_analysis(ev: AIDetectionEvent) -> dict:
 
 
 def _serialize_event(ev: AIDetectionEvent, linked_inc: Optional[Incident] = None) -> dict:
+    extracted_dets = _extract_detections(ev)
+    if ev.source_type == "demo_simulation":
+        inference_status = "simulated_demo"
+    elif extracted_dets:
+        inference_status = "completed_with_detections"
+    else:
+        inference_status = "completed_no_detections"
     return {
         "id": str(ev.id),
         "event_code": ev.event_code,
         "source_type": ev.source_type,
+        "inference_status": inference_status,
         "camera_label": ev.camera_label,
         "model_name": ev.model_name,
         "model_version": ev.model_version,
@@ -103,7 +115,7 @@ def _serialize_event(ev: AIDetectionEvent, linked_inc: Optional[Incident] = None
         "uploader_name": ev.uploader.full_name if ev.uploader else None,
         "reviewed_by": str(ev.reviewed_by) if ev.reviewed_by else None,
         "reviewer_name": ev.reviewer.full_name if ev.reviewer else None,
-        "detections": _extract_detections(ev),
+        "detections": extracted_dets,
         "detected_classes": ev.detected_classes,
         "violation_flag": ev.violation_flag,
         "violation_summary": ev.violation_summary,
@@ -142,6 +154,7 @@ def _find_recent_duplicate(
     camera_label: Optional[str],
     upload_checksum: str,
     window_seconds: int,
+    required_ppe: Optional[list[str]] = None,
 ) -> Optional[AIDetectionEvent]:
     if window_seconds <= 0:
         return None
@@ -169,6 +182,12 @@ def _find_recent_duplicate(
 
     for candidate in db.scalars(stmt).all():
         if candidate.media_path and _file_sha256(candidate.media_path) == upload_checksum:
+            if required_ppe is not None:
+                raw_json = candidate.detections_json if isinstance(candidate.detections_json, dict) else {}
+                prev_analysis = raw_json.get("violation_analysis") if isinstance(raw_json.get("violation_analysis"), dict) else {}
+                prev_req = prev_analysis.get("required_ppe_evaluated")
+                if prev_req is not None and sorted(prev_req) != sorted(required_ppe):
+                    continue
             return candidate
     return None
 
@@ -262,6 +281,7 @@ async def analyze_safety_media(
     location_id: Optional[uuid.UUID] = Form(default=None),
     camera_label: Optional[str] = Form(default=None),
     confidence_threshold: Optional[float] = Form(default=None),
+    required_ppe: Optional[str] = Form(default=None),
     allow_duplicate: bool = Form(default=False),
     ctx: CurrentUserContext = Depends(require_permissions("ai_monitoring:upload")),
     db: Session = Depends(get_db),
@@ -292,6 +312,22 @@ async def analyze_safety_media(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="camera_label must be 120 characters or fewer.",
         )
+
+    resolved_required_ppe: Optional[list[str]] = None
+    if required_ppe is not None:
+        model_meta = safety_detector.get_model_metadata()
+        if model_meta.get("model_available"):
+            try:
+                resolved_required_ppe = validate_required_ppe(
+                    required_ppe,
+                    model_meta.get("capabilities") or {},
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                ) from exc
+
     stored = await storage_service.save_upload(
         file,
         category="ai_uploads",
@@ -308,6 +344,7 @@ async def analyze_safety_media(
             camera_label=cleaned_camera,
             upload_checksum=stored.checksum_sha256,
             window_seconds=settings.AI_DEDUP_WINDOW_SECONDS,
+            required_ppe=resolved_required_ppe,
         )
         if existing_dup is not None:
             try:
@@ -315,8 +352,10 @@ async def analyze_safety_media(
             except OSError:
                 pass
             inc_map = _load_linked_incidents_map(db, [existing_dup.id])
+            serialized_dup = _serialize_event(existing_dup, inc_map.get(existing_dup.id))
             return {
-                "event": _serialize_event(existing_dup, inc_map.get(existing_dup.id)),
+                "event": serialized_dup,
+                "inference_status": serialized_dup["inference_status"],
                 "model_metadata": safety_detector.get_model_metadata(),
                 "deduplicated": True,
                 "dedup_notice": f"Identical media was already analyzed as {existing_dup.event_code} within the last {settings.AI_DEDUP_WINDOW_SECONDS}s.",
@@ -326,10 +365,13 @@ async def analyze_safety_media(
     source_type = "video_upload" if is_video else "image_upload"
 
     try:
+        infer_kwargs: dict = {"conf_threshold": confidence_threshold}
+        if resolved_required_ppe is not None:
+            infer_kwargs["required_ppe"] = resolved_required_ppe
         result = (
-            safety_detector.analyze_video(stored.absolute_path, conf_threshold=confidence_threshold)
+            safety_detector.analyze_video(stored.absolute_path, **infer_kwargs)
             if is_video
-            else safety_detector.analyze_image(stored.absolute_path, conf_threshold=confidence_threshold)
+            else safety_detector.analyze_image(stored.absolute_path, **infer_kwargs)
         )
     except (ModelNotProvisionedError, FileNotFoundError) as exc:
         try:
@@ -455,8 +497,10 @@ async def analyze_safety_media(
         )
         .where(AIDetectionEvent.id == event.id)
     )
+    serialized = _serialize_event(loaded, None)
     return {
-        "event": _serialize_event(loaded, None),
+        "event": serialized,
+        "inference_status": serialized["inference_status"],
         "model_metadata": safety_detector.get_model_metadata(),
         "deduplicated": False,
     }

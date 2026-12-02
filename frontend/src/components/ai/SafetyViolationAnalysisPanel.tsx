@@ -2,11 +2,106 @@ import { AlertCircle, AlertTriangle, CheckCircle2, Info, Loader2, ShieldAlert } 
 import {
   formatBbox,
   formatConfidence,
+  formatPpeCategoryList,
   getSeverityBadgeClasses,
   type AIDetectionEvent,
   type ModelMetadata,
+  type PPECategoryCapability,
   type ViolationAnalysis,
 } from '@/components/ai/aiMonitoringHelpers';
+
+interface RequiredPpeRulesSelectorProps {
+  categories: PPECategoryCapability[] | undefined;
+  selected: string[];
+  disabled?: boolean;
+  onToggle: (key: string) => void;
+}
+
+export function RequiredPpeRulesSelector({
+  categories,
+  selected,
+  disabled = false,
+  onToggle,
+}: RequiredPpeRulesSelectorProps) {
+  if (!categories || categories.length === 0) {
+    return null;
+  }
+
+  const supported = categories.filter((c) => c.supported);
+  const unsupported = categories.filter((c) => !c.supported);
+
+  return (
+    <div
+      data-ppe-rules-selector="true"
+      className="rounded border border-surface-border bg-surface-muted/50 p-3 text-xs space-y-2"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-bold uppercase tracking-wide text-navy-950">
+          Required PPE Rules (Active Model Scope)
+        </span>
+        <span className="text-[11px] text-slate-500">
+          {supported.length > 0
+            ? 'Select supported PPE items required in this mine zone. Unsupported categories cannot be enabled.'
+            : 'Active baseline model does not classify PPE items — manual inspection required.'}
+        </span>
+      </div>
+
+      {supported.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {supported.map((cat) => {
+            const checked = selected.includes(cat.key);
+            return (
+              <label
+                key={cat.key}
+                data-ppe-category={cat.key}
+                data-ppe-supported="true"
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                  checked
+                    ? 'border-navy-700 bg-navy-50 text-navy-950'
+                    : 'border-surface-border bg-white text-slate-700 hover:bg-slate-50'
+                } ${disabled ? 'cursor-not-allowed opacity-60' : ''}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  disabled={disabled}
+                  onChange={() => onToggle(cat.key)}
+                />
+                <span>{cat.label}</span>
+                {cat.optional_by_default && (
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-normal text-slate-600">
+                    Optional
+                  </span>
+                )}
+              </label>
+            );
+          })}
+        </div>
+      )}
+
+      {unsupported.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-surface-border/70">
+          <span className="text-[11px] font-semibold text-slate-500">Not supported by active model:</span>
+          {unsupported.map((cat) => (
+            <span
+              key={cat.key}
+              data-ppe-category={cat.key}
+              data-ppe-supported="false"
+              aria-disabled="true"
+              title={cat.unsupported_reason || 'Not supported by active model'}
+              className="inline-flex items-center gap-1 rounded border border-dashed border-slate-300 bg-slate-100 px-2 py-1 text-[11px] text-slate-500"
+            >
+              <span>{cat.label}</span>
+              <span className="rounded bg-slate-200 px-1 py-0.2 text-[9px] font-semibold uppercase text-slate-600">
+                Unsupported
+              </span>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface AIInferenceStatusBannerProps {
   modelInfo?: ModelMetadata | null;
@@ -115,13 +210,27 @@ export function AIInferenceStatusBanner({
     );
   }
 
+  const hasViolations = analysis?.overall_status === 'violations_flagged';
+  const needsReview = analysis?.overall_status === 'manual_review_required';
+  const bannerClasses = hasViolations
+    ? 'border-red-300 bg-status-critical-bg text-status-critical'
+    : needsReview
+      ? 'border-amber-300 bg-status-warning-bg text-status-warning'
+      : 'border-emerald-300 bg-status-compliant-bg text-status-compliant';
+
   return (
     <div
       role="status"
       data-ai-status="success"
-      className="flex items-start gap-2.5 rounded border border-emerald-300 bg-status-compliant-bg p-3 text-xs text-status-compliant"
+      className={`flex items-start gap-2.5 rounded border p-3 text-xs ${bannerClasses}`}
     >
-      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+      {hasViolations ? (
+        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+      ) : needsReview ? (
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+      ) : (
+        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+      )}
       <div className="space-y-0.5">
         <div className="font-semibold">
           {deduplicated
@@ -204,6 +313,34 @@ export function SafetyViolationAnalysisPanel({
         <div className="font-semibold">{analysis.summary}</div>
         <p className="mt-1 text-[11px] opacity-90">{analysis.disclaimer}</p>
       </div>
+
+      {/* Evaluated PPE Rule Scope & Unsupported Categories */}
+      {(analysis.required_ppe_evaluated !== undefined ||
+        (analysis.unsupported_ppe_categories && analysis.unsupported_ppe_categories.length > 0)) && (
+        <div
+          data-analysis-ppe-scope="true"
+          className="rounded border border-surface-border bg-surface-muted/40 px-3 py-2 text-[11px] text-slate-700 space-y-1"
+        >
+          {analysis.required_ppe_evaluated !== undefined && (
+            <div>
+              <strong className="text-navy-950">Evaluated PPE Rules:</strong>{' '}
+              {formatPpeCategoryList(analysis.required_ppe_evaluated)}
+              {analysis.optional_ppe_not_required && analysis.optional_ppe_not_required.length > 0 && (
+                <span className="text-slate-500">
+                  {' '}
+                  · Optional (not required): {formatPpeCategoryList(analysis.optional_ppe_not_required)}
+                </span>
+              )}
+            </div>
+          )}
+          {analysis.unsupported_ppe_categories && analysis.unsupported_ppe_categories.length > 0 && (
+            <div className="text-slate-600">
+              <strong>Not detected by model:</strong>{' '}
+              {formatPpeCategoryList(analysis.unsupported_ppe_categories)}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Per-Finding Grounded Cards */}
       {analysis.findings.length > 0 && (

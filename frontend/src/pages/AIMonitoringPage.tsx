@@ -17,13 +17,16 @@ import {
 import { api, extractErrorMessage, getAccessToken, getApiUrl } from '@/api/client';
 import {
   AIInferenceStatusBanner,
+  RequiredPpeRulesSelector,
   SafetyViolationAnalysisPanel,
 } from '@/components/ai/SafetyViolationAnalysisPanel';
 import {
   getAnalysisHistoryBadge,
+  getDetectionOverlayColor,
   suggestEscalationCategory,
   validateUploadFile,
   type AIDetectionEvent,
+  type DetectionBox,
   type ModelMetadata,
 } from '@/components/ai/aiMonitoringHelpers';
 import { useAuth } from '@/contexts/AuthContext';
@@ -42,15 +45,27 @@ interface AssignableUser {
   roles: string[];
 }
 
-function AuthenticatedImage({ mediaPath, alt }: { mediaPath: string; alt: string }) {
+function AuthenticatedImage({
+  mediaPath,
+  alt,
+  overlayDetections,
+  fallbackImageSize,
+}: {
+  mediaPath: string;
+  alt: string;
+  overlayDetections?: DetectionBox[];
+  fallbackImageSize?: { width: number; height: number } | null;
+}) {
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
 
   useEffect(() => {
     let active = true;
     let objectUrl: string | null = null;
     setSrc(null);
     setFailed(false);
+    setNaturalSize(null);
     const token = getAccessToken();
     fetch(getApiUrl(`/files/ai-media/${mediaPath}`), {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -89,12 +104,75 @@ function AuthenticatedImage({ mediaPath, alt }: { mediaPath: string; alt: string
       </div>
     );
   }
+
+  const resolvedSize = naturalSize || fallbackImageSize || null;
+  const showOverlay = Boolean(
+    overlayDetections && overlayDetections.length > 0 && resolvedSize && resolvedSize.width > 0 && resolvedSize.height > 0
+  );
+
   return (
-    <img
-      src={src}
-      alt={alt}
-      className="max-h-80 w-full rounded border border-surface-border bg-slate-950 object-contain"
-    />
+    <div className="flex max-h-80 w-full items-center justify-center overflow-hidden rounded border border-surface-border bg-slate-950">
+      <div className="relative inline-block max-h-80 max-w-full">
+        <img
+          src={src}
+          alt={alt}
+          onLoad={(e) => {
+            const img = e.currentTarget;
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+              setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
+            }
+          }}
+          className="block max-h-80 w-auto max-w-full"
+        />
+        {showOverlay && resolvedSize && overlayDetections && (
+          <svg
+            aria-label="Bounding box overlay"
+            data-bbox-overlay="true"
+            viewBox={`0 0 ${resolvedSize.width} ${resolvedSize.height}`}
+            preserveAspectRatio="none"
+            className="pointer-events-none absolute inset-0 h-full w-full"
+          >
+            {overlayDetections.map((det, idx) => {
+              const x = Math.max(0, det.bbox.x1);
+              const y = Math.max(0, det.bbox.y1);
+              const w = Math.max(1, det.bbox.x2 - det.bbox.x1);
+              const h = Math.max(1, det.bbox.y2 - det.bbox.y1);
+              const color = getDetectionOverlayColor(det.class_name);
+              const strokeW = Math.max(2, Math.round(Math.min(resolvedSize.width, resolvedSize.height) / 220));
+              const fontSize = Math.max(11, Math.round(Math.min(resolvedSize.width, resolvedSize.height) / 36));
+              const labelText = `${det.class_name} ${(det.confidence * 100).toFixed(0)}%`;
+              const labelW = Math.max(48, labelText.length * fontSize * 0.62 + 8);
+              const labelH = fontSize + 6;
+              const labelY = Math.max(0, y - labelH);
+              return (
+                <g key={idx}>
+                  <rect
+                    x={x}
+                    y={y}
+                    width={w}
+                    height={h}
+                    fill="none"
+                    stroke={color}
+                    strokeWidth={strokeW}
+                  />
+                  <rect x={x} y={labelY} width={labelW} height={labelH} fill={color} fillOpacity={0.88} />
+                  <text
+                    x={x + 4}
+                    y={labelY + fontSize}
+                    fill="#ffffff"
+                    fontSize={fontSize}
+                    fontWeight="600"
+                    fontFamily="ui-sans-serif, system-ui, sans-serif"
+                  >
+                    {labelText}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -115,6 +193,8 @@ export function AIMonitoringPage() {
   const [locationId, setLocationId] = useState('');
   const [cameraLabel, setCameraLabel] = useState('CAM-PORTAL-01');
   const [confThreshold, setConfThreshold] = useState('0.35');
+  const [selectedRequiredPpe, setSelectedRequiredPpe] = useState<string[]>([]);
+  const [ppeSelectionInitializedFor, setPpeSelectionInitializedFor] = useState<string | null>(null);
   const [lastAnalyzeResult, setLastAnalyzeResult] = useState<{
     event: AIDetectionEvent;
     deduplicated?: boolean;
@@ -130,7 +210,7 @@ export function AIMonitoringPage() {
 
   // Inspection & review state
   const [selectedEvent, setSelectedEvent] = useState<AIDetectionEvent | null>(null);
-  const [previewMode, setPreviewMode] = useState<'annotated' | 'original'>('annotated');
+  const [previewMode, setPreviewMode] = useState<'annotated' | 'overlay' | 'original'>('annotated');
   const [reviewNotes, setReviewNotes] = useState('');
   const [createIncident, setCreateIncident] = useState(true);
   const [incidentTitle, setIncidentTitle] = useState('');
@@ -152,6 +232,23 @@ export function AIMonitoringPage() {
     queryKey: ['ai-model-info'],
     queryFn: async () => (await api.get<ModelMetadata>('/ai-monitoring/model-info')).data,
   });
+
+  useEffect(() => {
+    if (!modelInfo?.capabilities) return;
+    const modelSig = `${modelInfo.model_name}:${(modelInfo.capabilities.default_required_ppe || []).join(',')}`;
+    if (ppeSelectionInitializedFor !== modelSig) {
+      setSelectedRequiredPpe(modelInfo.capabilities.default_required_ppe || []);
+      setPpeSelectionInitializedFor(modelSig);
+    }
+  }, [modelInfo, ppeSelectionInitializedFor]);
+
+  const toggleRequiredPpe = (key: string) => {
+    const supported = new Set(modelInfo?.capabilities?.supported_ppe_categories || []);
+    if (!supported.has(key)) return;
+    setSelectedRequiredPpe((prev) =>
+      prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]
+    );
+  };
 
   const { data: eventsData, isLoading, isError, error: queryError } = useQuery({
     queryKey: ['ai-events', search, filterMineId, filterReviewStatus, violationOnly],
@@ -243,13 +340,18 @@ export function AIMonitoringPage() {
       if (locationId) fd.append('location_id', locationId);
       if (cameraLabel.trim()) fd.append('camera_label', cameraLabel.trim());
       fd.append('confidence_threshold', String(parsedConf));
+      if (modelInfo?.ppe_detection_capable) {
+        fd.append('required_ppe', selectedRequiredPpe.join(','));
+      }
       return (
         await api.post<{
           event: AIDetectionEvent;
+          inference_status?: string;
           deduplicated?: boolean;
           dedup_notice?: string;
         }>('/ai-monitoring/analyze', fd, {
           headers: { 'Content-Type': 'multipart/form-data' },
+          timeout: 60000,
         })
       ).data;
     },
@@ -345,7 +447,7 @@ export function AIMonitoringPage() {
     <div className="space-y-5">
       <PageHeader
         title="AI-Powered Safety Monitoring"
-        description="Pretrained YOLOv8 computer vision analysis with confidence filtering, duplicate alert suppression, and mandatory human Safety Officer review."
+        description="Real backend ONNX computer vision PPE and hazard detection with configurable supported-PPE rules, duplicate alert suppression, and mandatory human Safety Officer review."
       />
 
       {/* Transparent Model Capabilities Banner */}
@@ -601,6 +703,15 @@ export function AIMonitoringPage() {
               />
             </div>
 
+            <div className="sm:col-span-2 lg:col-span-5">
+              <RequiredPpeRulesSelector
+                categories={modelInfo?.capabilities?.ppe_categories}
+                selected={selectedRequiredPpe}
+                disabled={analyzeMut.isPending || modelInfo?.model_available === false}
+                onToggle={toggleRequiredPpe}
+              />
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2 lg:col-span-5">
               <span className="text-[11px] text-slate-500">
                 Max upload size: {modelInfo?.max_upload_size_mb ?? 25} MB · Supported: JPG, PNG, WebP, MP4, WebM
@@ -659,6 +770,19 @@ export function AIMonitoringPage() {
                 </span>
                 <StatusBadge value={selectedEvent.review_status} />
                 {selectedEvent.violation_flag && <StatusBadge value="warning" />}
+                {selectedEvent.source_type === 'demo_simulation' ? (
+                  <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-800">
+                    Simulated Demo
+                  </span>
+                ) : selectedEvent.detections.length > 0 ? (
+                  <span className="rounded border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-800">
+                    Real Inference · {selectedEvent.detections.length} Detection{selectedEvent.detections.length === 1 ? '' : 's'}
+                  </span>
+                ) : (
+                  <span className="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-700">
+                    Real Inference · No Objects Detected
+                  </span>
+                )}
                 {selectedEvent.is_demo && (
                   <span className="rounded border border-industrial-orange-border bg-industrial-orange-light px-1.5 py-0.5 text-[10px] font-semibold uppercase text-industrial-orange">
                     DEMO
@@ -705,6 +829,17 @@ export function AIMonitoringPage() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => setPreviewMode('overlay')}
+                      className={`rounded px-2 py-0.5 font-medium ${
+                        previewMode === 'overlay'
+                          ? 'bg-navy-900 text-white'
+                          : 'text-slate-600 hover:text-navy-900'
+                      }`}
+                    >
+                      Original + Boxes
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setPreviewMode('original')}
                       className={`rounded px-2 py-0.5 font-medium ${
                         previewMode === 'original'
@@ -723,6 +858,15 @@ export function AIMonitoringPage() {
                   mediaPath={selectedEvent.annotated_media_path}
                   alt={`Annotated detection ${selectedEvent.event_code}`}
                 />
+              ) : previewMode === 'overlay' &&
+                selectedEvent.source_type === 'image_upload' &&
+                selectedEvent.media_path ? (
+                <AuthenticatedImage
+                  mediaPath={selectedEvent.media_path}
+                  alt={`Original frame with detection overlay ${selectedEvent.event_code}`}
+                  overlayDetections={selectedEvent.detections}
+                  fallbackImageSize={selectedEvent.violation_analysis?.image_size}
+                />
               ) : selectedEvent.source_type === 'image_upload' && selectedEvent.media_path ? (
                 <AuthenticatedImage
                   mediaPath={selectedEvent.media_path}
@@ -732,8 +876,8 @@ export function AIMonitoringPage() {
                 <div className="rounded border border-amber-200 bg-amber-50/60 p-6 text-center text-xs text-amber-900">
                   <div className="font-semibold uppercase tracking-wide">Simulated Demonstration Detection Event</div>
                   <p className="mt-1 text-slate-700">
-                    This is a clearly flagged demo record for workflow evaluation. Upload a real image or video clip
-                    above to run live OpenCV DNN YOLOv8n inference.
+                    This is a clearly flagged demo record for workflow evaluation — not real model inference.
+                    Upload a real image or video clip above to run live OpenCV DNN ONNX detection.
                   </p>
                 </div>
               ) : (

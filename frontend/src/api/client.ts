@@ -104,6 +104,12 @@ api.interceptors.response.use(
 
 export function extractErrorMessage(err: unknown): string {
   if (axios.isAxiosError(err)) {
+    if (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT') {
+      return 'Request timed out waiting for the backend server. If the server is waking up or analyzing a large file, retry shortly.';
+    }
+    if (!err.response) {
+      return 'Unable to reach the backend API server. Check your network connection and backend service status.';
+    }
     const detail = err.response?.data?.detail;
     if (typeof detail === 'string') return detail;
     if (Array.isArray(detail)) return detail.map((d) => d.msg || String(d)).join('; ');

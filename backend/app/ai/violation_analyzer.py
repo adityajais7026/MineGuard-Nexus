@@ -28,6 +28,18 @@ PENDING_VERIFICATION_LABEL = "AI-flagged — pending human verification"
 
 PERSON_ALIASES = {"person", "worker", "miner", "human"}
 
+# Ordered catalog of selectable PPE rule categories presented in Safety Vision UI & API validation.
+PPE_CATEGORY_CATALOG: tuple[tuple[str, str], ...] = (
+    ("helmet", "Safety Helmet / Hardhat"),
+    ("vest", "High-Visibility Safety Vest"),
+    ("mask", "Respiratory Mask / Respirator"),
+    ("gloves", "Protective Safety Gloves"),
+    ("boots", "Safety Boots / Safety Shoes"),
+    ("goggles", "Protective Safety Goggles"),
+)
+PPE_CATEGORY_LABELS: dict[str, str] = dict(PPE_CATEGORY_CATALOG)
+OPTIONAL_BY_DEFAULT_PPE: set[str] = {"mask"}
+
 # Canonical PPE item -> (explicit negative aliases, positive aliases, plain-language missing text, severity, action, body zone)
 PPE_RULES: dict[str, dict[str, Any]] = {
     "helmet": {
@@ -300,7 +312,42 @@ def _detect_visibility_flags(
     return flags
 
 
-def inspect_model_capabilities(supported_classes: list[str], model_name: str) -> dict[str, Any]:
+def parse_required_ppe_setting(raw: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    """Parse comma-separated or list-valued PPE category keys into deduplicated normalized keys."""
+    if raw is None:
+        return []
+    tokens = raw.split(",") if isinstance(raw, str) else list(raw)
+    alias_to_key = {
+        "hardhat": "helmet",
+        "hard_hat": "helmet",
+        "safety_helmet": "helmet",
+        "safety_vest": "vest",
+        "hi_vis": "vest",
+        "respirator": "mask",
+        "safety_mask": "mask",
+        "safety_gloves": "gloves",
+        "safety_boots": "boots",
+        "safety_shoes": "boots",
+        "shoes": "boots",
+        "safety_goggles": "goggles",
+        "safety_glasses": "goggles",
+    }
+    seen: list[str] = []
+    for tok in tokens:
+        norm = normalize_class_label(str(tok))
+        if not norm:
+            continue
+        canonical = alias_to_key.get(norm, norm)
+        if canonical not in seen:
+            seen.append(canonical)
+    return seen
+
+
+def inspect_model_capabilities(
+    supported_classes: list[str],
+    model_name: str,
+    default_required_ppe: str | list[str] | None = None,
+) -> dict[str, Any]:
     norm_classes = {normalize_class_label(c) for c in supported_classes}
     supported_neg_ppe = sorted(
         item for item, rule in PPE_RULES.items() if norm_classes.intersection(rule["negative_aliases"])
@@ -308,12 +355,41 @@ def inspect_model_capabilities(supported_classes: list[str], model_name: str) ->
     supported_pos_ppe = sorted(
         item for item, rule in PPE_RULES.items() if norm_classes.intersection(rule["positive_aliases"])
     )
+    supported_any_ppe = set(supported_neg_ppe) | set(supported_pos_ppe)
+
+    configured_defaults = parse_required_ppe_setting(default_required_ppe)
+    if configured_defaults:
+        resolved_defaults = [k for k, _lbl in PPE_CATEGORY_CATALOG if k in supported_any_ppe and k in configured_defaults]
+    else:
+        non_optional = [k for k, _lbl in PPE_CATEGORY_CATALOG if k in supported_any_ppe and k not in OPTIONAL_BY_DEFAULT_PPE]
+        resolved_defaults = non_optional or [k for k, _lbl in PPE_CATEGORY_CATALOG if k in supported_any_ppe]
+
+    ppe_categories: list[dict[str, Any]] = []
+    for key, label in PPE_CATEGORY_CATALOG:
+        is_supported = key in supported_any_ppe
+        ppe_categories.append(
+            {
+                "key": key,
+                "label": label,
+                "supported": is_supported,
+                "positive_supported": key in supported_pos_ppe,
+                "negative_supported": key in supported_neg_ppe,
+                "default_required": key in resolved_defaults,
+                "optional_by_default": is_supported and key in OPTIONAL_BY_DEFAULT_PPE and key not in resolved_defaults,
+                "unsupported_reason": None if is_supported else f"Not detected by active model ({model_name})",
+            }
+        )
+
     return {
         "model_name": model_name,
         "supported_classes": list(supported_classes),
         "person_supported": bool(norm_classes.intersection(PERSON_ALIASES)),
         "ppe_violation_classes_supported": supported_neg_ppe,
         "positive_ppe_classes_supported": supported_pos_ppe,
+        "supported_ppe_categories": [c["key"] for c in ppe_categories if c["supported"]],
+        "unsupported_ppe_categories": [c["key"] for c in ppe_categories if not c["supported"]],
+        "default_required_ppe": resolved_defaults,
+        "ppe_categories": ppe_categories,
         "fire_smoke_supported": bool(norm_classes.intersection(FIRE_ALIASES | SMOKE_ALIASES)),
         "person_vehicle_proximity_supported": bool(
             norm_classes.intersection(PERSON_ALIASES) and norm_classes.intersection(HEAVY_VEHICLE_ALIASES)
@@ -360,6 +436,40 @@ def _make_finding(
     }
 
 
+def validate_required_ppe(
+    requested: str | list[str] | tuple[str, ...] | None,
+    capabilities: dict[str, Any],
+) -> list[str]:
+    """Validate and resolve requested required-PPE categories against active model capabilities."""
+    supported = list(capabilities.get("supported_ppe_categories") or [])
+    supported_set = set(supported)
+    known_keys = set(PPE_CATEGORY_LABELS.keys()) | {"ppe"}
+
+    if requested is None:
+        return list(capabilities.get("default_required_ppe") or [])
+
+    parsed = parse_required_ppe_setting(requested)
+    if not parsed:
+        return []
+
+    unknown = [k for k in parsed if k not in known_keys]
+    if unknown:
+        raise ValueError(
+            f"Unknown PPE rule category: {', '.join(unknown)}. "
+            f"Valid categories: {', '.join(k for k, _ in PPE_CATEGORY_CATALOG)}."
+        )
+
+    unsupported = [k for k in parsed if k not in supported_set and k != "ppe"]
+    if unsupported:
+        model_name = capabilities.get("model_name") or "active model"
+        sup_text = ", ".join(supported) if supported else "none"
+        raise ValueError(
+            f"Requested PPE rule category ({', '.join(unsupported)}) is not supported by "
+            f"active model '{model_name}'. Supported PPE categories: {sup_text}."
+        )
+    return parsed
+
+
 def analyze_safety_violations(
     detections: list[dict[str, Any]],
     *,
@@ -369,9 +479,15 @@ def analyze_safety_violations(
     image_size: tuple[int, int] | None = None,
     frames_sampled: int = 1,
     review_status: str = "pending_review",
+    required_ppe: list[str] | None = None,
+    default_required_ppe: str | list[str] | None = None,
 ) -> dict[str, Any]:
     """Produce a grounded Safety Violation Analysis strictly from detections and configured rules."""
-    capabilities = inspect_model_capabilities(supported_classes, model_name)
+    capabilities = inspect_model_capabilities(
+        supported_classes,
+        model_name,
+        default_required_ppe=default_required_ppe,
+    )
     strong_floor = round(max(float(conf_threshold) + 0.15, 0.55), 4)
     counts = dict(sorted(Counter(str(d.get("class_name", "unknown")) for d in detections).items()))
 
@@ -390,6 +506,21 @@ def analyze_safety_violations(
     has_ppe_neg_classes = bool(capabilities["ppe_violation_classes_supported"])
     has_ppe_pos_classes = bool(capabilities["positive_ppe_classes_supported"])
     model_has_any_ppe = has_ppe_neg_classes or has_ppe_pos_classes
+    supported_ppe_set = set(capabilities["supported_ppe_categories"])
+
+    if required_ppe is None:
+        active_required_list = list(capabilities["default_required_ppe"])
+        active_required_set = set(active_required_list)
+        if "ppe" in capabilities["ppe_violation_classes_supported"]:
+            active_required_set.add("ppe")
+    else:
+        parsed_req = parse_required_ppe_setting(required_ppe)
+        active_required_list = [k for k in parsed_req if k in supported_ppe_set]
+        active_required_set = set(active_required_list)
+        if "ppe" in parsed_req and "ppe" in capabilities["ppe_violation_classes_supported"]:
+            active_required_set.add("ppe")
+
+    optional_not_required = [k for k in capabilities["supported_ppe_categories"] if k not in active_required_set]
 
     for frame_index, frame_dets in frames.items():
         persons: list[dict[str, Any]] = []
@@ -412,11 +543,13 @@ def analyze_safety_violations(
             else:
                 neg_item = _classify_ppe_negative(norm)
                 if neg_item is not None:
-                    neg_ppe_dets.append((neg_item, det))
+                    if neg_item in active_required_set:
+                        neg_ppe_dets.append((neg_item, det))
                     continue
                 pos_item = _classify_ppe_positive(norm)
                 if pos_item is not None:
-                    pos_ppe_dets.append((pos_item, det))
+                    if pos_item in active_required_set:
+                        pos_ppe_dets.append((pos_item, det))
 
         # 1. Fire & Smoke detections (direct environmental/life-safety hazards)
         for fire_det in fire_dets:
@@ -758,10 +891,15 @@ def analyze_safety_violations(
                 frame_index=frame_index,
             )
 
-        # 2e. Supported positive PPE items where a worker has NEITHER positive NOR negative PPE matched:
+        # 2e. Supported positive PPE items (among active required rules) where a worker has
+        # NEITHER positive NOR negative PPE matched:
         # NEVER infer a violation from the mere absence of a positive PPE detection!
         # Instead report insufficient/obscured evidence -> manual review required.
-        checkable_positive_items = list(capabilities["positive_ppe_classes_supported"])
+        checkable_positive_items = [
+            item
+            for item in capabilities["positive_ppe_classes_supported"]
+            if item in active_required_set
+        ]
         if checkable_positive_items and persons:
             ambiguous_worker_indices = {
                 idx for _item, _det, p_idxs, _sc in pos_ambiguous for idx in p_idxs
@@ -938,6 +1076,14 @@ def analyze_safety_violations(
         "confidence_threshold_used": round(float(conf_threshold), 4),
         "strong_confidence_floor": strong_floor,
         "frames_sampled": int(frames_sampled),
+        "image_size": (
+            {"width": int(image_size[0]), "height": int(image_size[1])}
+            if image_size is not None
+            else None
+        ),
+        "required_ppe_evaluated": active_required_list,
+        "optional_ppe_not_required": optional_not_required,
+        "unsupported_ppe_categories": list(capabilities["unsupported_ppe_categories"]),
         "model_capabilities": capabilities,
         "person_ppe_associations": person_associations,
         "findings": findings,

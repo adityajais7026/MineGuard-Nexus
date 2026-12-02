@@ -28,6 +28,31 @@ export interface ViolationFinding {
   ai_flagged: boolean;
 }
 
+export interface PPECategoryCapability {
+  key: string;
+  label: string;
+  supported: boolean;
+  positive_supported: boolean;
+  negative_supported: boolean;
+  default_required: boolean;
+  optional_by_default?: boolean;
+  unsupported_reason?: string | null;
+}
+
+export interface ModelCapabilities {
+  model_name: string;
+  supported_classes: string[];
+  person_supported: boolean;
+  ppe_violation_classes_supported: string[];
+  positive_ppe_classes_supported: string[];
+  supported_ppe_categories?: string[];
+  unsupported_ppe_categories?: string[];
+  default_required_ppe?: string[];
+  ppe_categories?: PPECategoryCapability[];
+  fire_smoke_supported: boolean;
+  person_vehicle_proximity_supported: boolean;
+}
+
 export interface ViolationAnalysis {
   schema_version: string;
   overall_status: 'violations_flagged' | 'manual_review_required' | 'no_violations_detected';
@@ -39,25 +64,27 @@ export interface ViolationAnalysis {
   confidence_threshold_used: number;
   strong_confidence_floor: number;
   frames_sampled: number;
+  image_size?: { width: number; height: number } | null;
+  required_ppe_evaluated?: string[];
+  optional_ppe_not_required?: string[];
+  unsupported_ppe_categories?: string[];
   event_review_status?: string;
   event_review_status_label?: string;
   reconstructed_from_legacy_record?: boolean;
-  model_capabilities?: {
-    model_name: string;
-    supported_classes: string[];
-    person_supported: boolean;
-    ppe_violation_classes_supported: string[];
-    positive_ppe_classes_supported: string[];
-    fire_smoke_supported: boolean;
-    person_vehicle_proximity_supported: boolean;
-  };
+  model_capabilities?: ModelCapabilities;
   findings: ViolationFinding[];
 }
+
+export type InferenceStatus =
+  | 'completed_with_detections'
+  | 'completed_no_detections'
+  | 'simulated_demo';
 
 export interface AIDetectionEvent {
   id: string;
   event_code: string;
   source_type: string;
+  inference_status?: InferenceStatus;
   camera_label?: string | null;
   model_name: string;
   model_version?: string | null;
@@ -102,9 +129,48 @@ export interface ModelMetadata {
   video_inference_supported?: boolean;
   max_upload_size_mb?: number;
   supported_default_classes: string[];
+  capabilities?: ModelCapabilities;
   limitations_notice: string;
   confidence_threshold: number;
   dedup_window_seconds?: number;
+}
+
+export const PPE_RULE_LABELS: Record<string, string> = {
+  helmet: 'Safety Helmet / Hardhat',
+  vest: 'High-Visibility Safety Vest',
+  mask: 'Respiratory Mask / Respirator',
+  gloves: 'Protective Safety Gloves',
+  boots: 'Safety Boots / Safety Shoes',
+  goggles: 'Protective Safety Goggles',
+};
+
+export function formatPpeCategoryList(keys: string[] | undefined | null): string {
+  if (!keys || keys.length === 0) return 'None';
+  return keys.map((k) => PPE_RULE_LABELS[k] || k).join(', ');
+}
+
+export function getDetectionOverlayColor(className: string): string {
+  const norm = className.trim().toLowerCase().replace(/[-\s]+/g, '_');
+  if (
+    norm.startsWith('no_') ||
+    norm.startsWith('without_') ||
+    norm.startsWith('missing_') ||
+    norm.includes('fire') ||
+    norm.includes('smoke')
+  ) {
+    return '#dc2626';
+  }
+  if (
+    ['hardhat', 'helmet', 'hard_hat', 'safety_helmet', 'safety_vest', 'vest', 'mask', 'respirator', 'gloves', 'boots', 'safety_shoes', 'goggles'].includes(
+      norm
+    )
+  ) {
+    return '#15803d';
+  }
+  if (norm === 'person' || norm === 'worker') {
+    return '#1d4ed8';
+  }
+  return '#d97706';
 }
 
 export const ALLOWED_AI_MIME_TYPES = new Set([
@@ -212,24 +278,30 @@ export function suggestEscalationCategory(
   if (supportedFinding?.incident_category) {
     return supportedFinding.incident_category;
   }
-  const lower = detectedClasses.map((c) => c.toLowerCase());
+  const lower = detectedClasses.map((c) => c.trim().toLowerCase().replace(/[-\s]+/g, '_'));
   if (lower.some((c) => c.includes('fire') || c.includes('smoke'))) return 'fire_hazard';
   if (
     lower.some(
       (c) =>
         c.includes('no_helmet') ||
-        c.includes('no-helmet') ||
+        c.includes('no_hardhat') ||
+        c.includes('no_hard_hat') ||
         c.includes('no_vest') ||
-        c.includes('no-vest') ||
+        c.includes('no_safety_vest') ||
+        c.includes('no_mask') ||
         c.includes('no_ppe')
     )
   ) {
     return 'ppe_violation';
   }
-  if (ppeConfigured && lower.some((c) => c.includes('helmet') || c.includes('vest'))) {
+  if (ppeConfigured && lower.some((c) => c.includes('helmet') || c.includes('hardhat') || c.includes('vest'))) {
     return 'ppe_violation';
   }
-  if (lower.some((c) => ['truck', 'car', 'bus', 'train', 'motorcycle'].includes(c))) {
+  if (
+    lower.some((c) =>
+      ['truck', 'car', 'bus', 'train', 'motorcycle', 'machinery', 'vehicle'].includes(c)
+    )
+  ) {
     return 'equipment_hazard';
   }
   return 'unsafe_working_conditions';

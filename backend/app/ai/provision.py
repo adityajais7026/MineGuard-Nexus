@@ -43,6 +43,24 @@ def _resolve_target_path(configured: str) -> Path:
     return weights_dir / p
 
 
+class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow redirects (e.g. GitHub release asset -> objects.githubusercontent.com) strictly over HTTPS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise ValueError("Refused redirect to non-HTTPS URL during AI model download.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _sanitize_url_for_log(url: str) -> str:
+    """Strip query parameters, fragments, and embedded credentials before logging."""
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{host}{port}{parsed.path}"
+
+
 def provision_configured_model() -> Path | None:
     """Download and SHA-256 verify AI_MODEL_URL if configured; return resolved path or None if unset."""
     settings = get_settings()
@@ -71,21 +89,27 @@ def provision_configured_model() -> Path | None:
     tmp_path = target_path.with_suffix(target_path.suffix + ".downloading")
     hasher = hashlib.sha256()
     total_bytes = 0
+    safe_url = _sanitize_url_for_log(url)
+    opener = urllib.request.build_opener(_HTTPSOnlyRedirectHandler())
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "MineGuard-Nexus-Model-Provisioner/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as resp, tmp_path.open("wb") as out:
+        with opener.open(req, timeout=90) as resp, tmp_path.open("wb") as out:
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
                     break
                 total_bytes += len(chunk)
                 if total_bytes > MAX_MODEL_BYTES:
-                    raise ValueError(f"Downloaded model exceeds maximum allowed size ({MAX_MODEL_BYTES // (1024 * 1024)} MB).")
+                    raise ValueError(
+                        f"Downloaded model from {safe_url} exceeds maximum allowed size ({MAX_MODEL_BYTES // (1024 * 1024)} MB)."
+                    )
                 hasher.update(chunk)
                 out.write(chunk)
+        if total_bytes == 0:
+            raise ValueError(f"Downloaded model from {safe_url} is empty (0 bytes).")
         actual_sha = hasher.hexdigest().lower()
         if actual_sha != expected_sha:
-            raise ValueError(f"Model SHA-256 mismatch: expected {expected_sha}, got {actual_sha}.")
+            raise ValueError(f"Model SHA-256 mismatch for {safe_url}: expected {expected_sha}, got {actual_sha}.")
         tmp_path.replace(target_path)
         return target_path
     except Exception:

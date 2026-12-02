@@ -41,16 +41,19 @@ Then place `ppe_detector.onnx` and `ppe_detector.classes.txt` into `backend/weig
 Render's Free plan (and any paid service without an attached Persistent Disk) uses an **ephemeral container filesystem**—files manually copied into a running container are wiped on every restart, spin-down, or redeploy. Use one of these persistent provisioning methods:
 
 ### Option A: Verified HTTPS Download on Startup (Works on Render Free & Paid Plans)
-1. Upload your licensed `.onnx` file to private/controlled HTTPS object storage (e.g., Cloudflare R2, AWS S3 presigned URL, or private release asset) and compute its SHA-256 digest:
+1. Use either the official verified `VoxDroid/ppe-guard` `v2.0.1` release asset (or mirror the verified `.onnx` file to your own controlled HTTPS storage such as Cloudflare R2 / AWS S3) and confirm its SHA-256 digest:
    ```powershell
-   Get-FileHash .\backend\weights\<model>.onnx -Algorithm SHA256
+   Get-FileHash .\backend\weights\ppe-yolo26s.onnx -Algorithm SHA256
    ```
 2. Set these Render Environment Variables on `mineguard-nexus-api`:
-   - `AI_MODEL_PATH=<model>.onnx` *(or `AI_PPE_MODEL_PATH=<ppe_model>.onnx` + `AI_PPE_CLASSES=...`)*
-   - `AI_MODEL_URL=https://<your-storage-host>/<path>/<model>.onnx`
-   - `AI_MODEL_SHA256=<64-char-hex-sha256>`
-   - `AI_MODEL_LICENSE=<your-model-license>` *(e.g., `Apache-2.0` or `Commercial / Custom Trained`)*
-3. On every boot or redeploy, `backend/start.sh` executes `python -m app.ai.provision`, which downloads over HTTPS, verifies the exact SHA-256 checksum, writes atomically to `/app/weights/<model>.onnx`, and deletes any mismatched file.
+   - `AI_PPE_MODEL_PATH=ppe-yolo26s.onnx`
+   - `AI_PPE_CLASSES=Hardhat,Mask,NO-Hardhat,NO-Mask,NO-Safety Vest,Person,Safety Cone,Safety Vest,machinery,vehicle`
+   - `AI_DEFAULT_REQUIRED_PPE=helmet,vest` *(masks remain opt-in per upload to prevent unnecessary mask alerts in non-respirator zones)*
+   - `AI_MODEL_URL=https://github.com/VoxDroid/ppe-guard/releases/download/v2.0.1/ppe-yolo26s.onnx`
+   - `AI_MODEL_SHA256=be9cf5411f135710f20ba2eb54deb0266003a7af074b6707ba7b0863eac3fd64`
+   - `AI_MODEL_LICENSE=AGPL-3.0 (VoxDroid/ppe-guard v2.0.1 / Ultralytics YOLO26s; Dataset CC BY 4.0)`
+   - `AI_CONFIDENCE_THRESHOLD=0.35`
+3. On every boot or redeploy, `backend/start.sh` executes `python -m app.ai.provision`, which downloads over HTTPS (blocking any HTTP redirect downgrade), verifies the exact SHA-256 checksum, writes atomically to `/app/weights/ppe-yolo26s.onnx`, and deletes any mismatched file.
 
 ### Option B: Render Persistent Disk (Paid Starter+ Plans)
 1. Attach a Render Persistent Disk mounted at `/var/data/weights` (or `/app/weights`).
@@ -60,5 +63,5 @@ Render's Free plan (and any paid service without an attached Persistent Disk) us
 ### Option C: Private Container Registry Image
 Build and push a private Docker image from a CI runner that injects your licensed `.onnx` model into `backend/weights/` at image build time (`backend/Dockerfile` copies `weights/` automatically), keeping model binaries strictly out of Git.
 
-### License Compliance
-Before deploying any third-party pretrained model in production, verify its license terms (e.g., GNU AGPL-3.0 for Ultralytics pretrained weights vs. Apache-2.0 / MIT / commercial license) against your organization's legal requirements.
+### License Compliance & Source-Sharing Notice
+See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) for complete copyright, dataset (CC BY 4.0), MIT repository, and **GNU AGPL-3.0** weight-license disclosures. Because `ppe-yolo26s.onnx` is trained with Ultralytics YOLO under **GNU AGPL-3.0**, commercial or closed-source network deployment requires either complying with AGPL-3.0 Section 13 source-sharing terms, holding an Ultralytics Enterprise license, or substituting permissively licensed weights.

@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image, UnidentifiedImageError
 
 from app.ai.violation_analyzer import (
+    PPE_CATEGORY_LABELS,
     analyze_safety_violations,
     inspect_model_capabilities,
     normalize_class_label,
@@ -47,8 +48,12 @@ PPE_VIOLATION_KEYWORDS = {
     "no-helmet",
     "no_hardhat",
     "no-hardhat",
+    "no_hard_hat",
+    "no-hard-hat",
     "no_vest",
     "no-vest",
+    "no_safety_vest",
+    "no-safety-vest",
     "no_ppe",
     "no-ppe",
     "no_mask",
@@ -57,14 +62,37 @@ PPE_VIOLATION_KEYWORDS = {
     "no-gloves",
     "no_boots",
     "no-boots",
+    "no_safety_boots",
+    "no-safety-boots",
+    "no_safety_shoes",
+    "no-safety-shoes",
     "no_goggles",
     "no-goggles",
     "fire",
     "smoke",
 }
 
+PPE_POSITIVE_CLASSES = {
+    "helmet",
+    "hardhat",
+    "hard_hat",
+    "safety_helmet",
+    "vest",
+    "safety_vest",
+    "mask",
+    "respirator",
+    "safety_mask",
+    "gloves",
+    "safety_gloves",
+    "boots",
+    "safety_boots",
+    "safety_shoes",
+    "goggles",
+    "safety_goggles",
+}
+
 FIRE_HAZARD_KEYWORDS = {"fire", "smoke", "flame"}
-VEHICLE_CLASSES = {"truck", "car", "bus", "motorcycle", "train", "bicycle"}
+VEHICLE_CLASSES = {"truck", "car", "bus", "motorcycle", "train", "bicycle", "machinery", "vehicle"}
 
 
 class ModelNotProvisionedError(FileNotFoundError):
@@ -85,15 +113,18 @@ class UnsupportedMediaError(ValueError):
 
 def infer_incident_category_from_detections(detected_classes: list[str], ppe_model_configured: bool = False) -> str:
     """Honestly map detected classes to an incident category without fabricating PPE violations."""
-    lower = {c.lower() for c in detected_classes}
-    if any(any(k in cls for k in FIRE_HAZARD_KEYWORDS) for cls in lower):
+    normalized = {normalize_class_label(c) for c in detected_classes}
+    neg_ppe_keys = {k.replace("-", "_") for k in (PPE_VIOLATION_KEYWORDS - FIRE_HAZARD_KEYWORDS)}
+    if any(any(k in cls for k in FIRE_HAZARD_KEYWORDS) for cls in normalized):
         return "fire_hazard"
-    if any(any(k in cls for k in PPE_VIOLATION_KEYWORDS - FIRE_HAZARD_KEYWORDS) for cls in lower):
+    if any(any(k in cls for k in neg_ppe_keys) for cls in normalized):
         return "ppe_violation"
-    if ppe_model_configured and any("helmet" in cls or "vest" in cls or "ppe" in cls for cls in lower):
+    if ppe_model_configured and any(
+        "helmet" in cls or "hardhat" in cls or "vest" in cls or "ppe" in cls for cls in normalized
+    ):
         return "ppe_violation"
-    has_person = "person" in lower
-    has_vehicle = bool(lower.intersection(VEHICLE_CLASSES))
+    has_person = "person" in normalized
+    has_vehicle = bool(normalized.intersection(VEHICLE_CLASSES))
     if has_person and has_vehicle:
         return "equipment_hazard"
     if has_vehicle:
@@ -117,6 +148,9 @@ class DetectionResult:
     confidence_threshold_used: float = 0.35
     frames_sampled: int = 1
     violation_analysis: dict[str, Any] | None = None
+    image_width: int | None = None
+    image_height: int | None = None
+    inference_status: str = "completed_with_detections"
 
 
 class SafetyVisionDetector:
@@ -397,7 +431,12 @@ class SafetyVisionDetector:
             load_error = f"Unexpected model load failure: {exc}"
 
         model_available = model_status == "ready"
-        caps = inspect_model_capabilities(supported_classes, model_name)
+        default_req_setting = getattr(settings, "AI_DEFAULT_REQUIRED_PPE", "helmet,vest")
+        caps = inspect_model_capabilities(
+            supported_classes,
+            model_name,
+            default_required_ppe=default_req_setting,
+        )
         ppe_capable = model_available and bool(
             caps["ppe_violation_classes_supported"] or caps["positive_ppe_classes_supported"]
         )
@@ -421,10 +460,20 @@ class SafetyVisionDetector:
                 "Live inference is disabled until a valid model and matching class labels are provisioned."
             )
         elif ppe_capable:
+            unsupported_labels = [
+                PPE_CATEGORY_LABELS.get(k, k) for k in caps.get("unsupported_ppe_categories", [])
+            ]
+            unsupported_clause = (
+                f" Does NOT detect: {', '.join(unsupported_labels)}."
+                if unsupported_labels
+                else ""
+            )
             notice = (
-                "Dedicated PPE/safety detection model loaded and verified. Safety Violation Analysis "
-                "evaluates spatial person-to-PPE associations and configured rules; human Safety Officer "
-                "review remains mandatory before confirming any violation."
+                "Dedicated PPE/safety ONNX model loaded and verified. Safety Violation Analysis "
+                "evaluates spatial person-to-PPE associations strictly for enabled required-PPE rules."
+                f"{unsupported_clause} Accuracy drops on distant, dark, or occluded workers, bare heads "
+                "can be missed, and bright non-PPE clothing or hats may trigger false positives; "
+                "human Safety Officer review remains mandatory."
             )
         else:
             notice = (
@@ -555,7 +604,11 @@ class SafetyVisionDetector:
         detections: list[dict[str, Any]] = []
         annotated = image_bgr.copy()
         if boxes_xywh:
-            indices = cv2.dnn.NMSBoxes(boxes_xywh, confidences, conf_threshold, 0.45)
+            # Class-aware batched NMS prevents overlapping torso/vest boxes from suppressing Person boxes
+            if hasattr(cv2.dnn, "NMSBoxesBatched"):
+                indices = cv2.dnn.NMSBoxesBatched(boxes_xywh, confidences, class_ids, conf_threshold, 0.45)
+            else:
+                indices = cv2.dnn.NMSBoxes(boxes_xywh, confidences, conf_threshold, 0.45)
             for idx in np.array(indices).flatten():
                 x, y, w, h = boxes_xywh[idx]
                 cls_name = class_names[class_ids[idx]]
@@ -571,7 +624,15 @@ class SafetyVisionDetector:
 
                 cls_lower = normalize_class_label(cls_name)
                 is_violation_cls = any(k.replace("-", "_") in cls_lower for k in PPE_VIOLATION_KEYWORDS)
-                color = (30, 38, 200) if is_violation_cls else ((0, 110, 220) if cls_lower == "person" else (18, 92, 168))
+                is_positive_ppe = cls_lower in PPE_POSITIVE_CLASSES
+                if is_violation_cls:
+                    color = (30, 38, 200)  # Crimson red (BGR) for missing PPE / fire / smoke
+                elif is_positive_ppe:
+                    color = (34, 139, 34)  # Emerald green (BGR) for verified positive PPE
+                elif cls_lower == "person":
+                    color = (210, 110, 0)  # Steel blue (BGR) for workers
+                else:
+                    color = (18, 120, 210)  # Amber (BGR) for vehicles / machinery / cones
                 cv2.rectangle(annotated, (x, y), (x + w, y + h), color, 2)
                 label = f"{cls_name} {conf:.2f}"
                 (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
@@ -621,7 +682,12 @@ class SafetyVisionDetector:
         detections.sort(key=lambda d: d["confidence"], reverse=True)
         return detections, res.plot()
 
-    def analyze_image(self, image_path: Path, conf_threshold: float | None = None) -> DetectionResult:
+    def analyze_image(
+        self,
+        image_path: Path,
+        conf_threshold: float | None = None,
+        required_ppe: list[str] | None = None,
+    ) -> DetectionResult:
         settings = get_settings()
         threshold = settings.AI_CONFIDENCE_THRESHOLD if conf_threshold is None else max(0.10, min(0.95, float(conf_threshold)))
         backend, target_path, is_custom_or_ppe, custom_classes, active_classes = self._get_engine()
@@ -667,6 +733,8 @@ class SafetyVisionDetector:
             image_size=(orig_w, orig_h),
             frames_sampled=1,
             review_status="pending_review",
+            required_ppe=required_ppe,
+            default_required_ppe=getattr(settings, "AI_DEFAULT_REQUIRED_PPE", "helmet,vest"),
         )
         violation_flag = bool(
             analysis["supported_violation_count"] > 0 or analysis["manual_review_count"] > 0
@@ -689,6 +757,9 @@ class SafetyVisionDetector:
             confidence_threshold_used=threshold,
             frames_sampled=1,
             violation_analysis=analysis,
+            image_width=orig_w,
+            image_height=orig_h,
+            inference_status="completed_with_detections" if detections else "completed_no_detections",
         )
 
     def analyze_video(
@@ -696,6 +767,7 @@ class SafetyVisionDetector:
         video_path: Path,
         max_samples: int = 5,
         conf_threshold: float | None = None,
+        required_ppe: list[str] | None = None,
     ) -> DetectionResult:
         settings = get_settings()
         threshold = settings.AI_CONFIDENCE_THRESHOLD if conf_threshold is None else max(0.10, min(0.95, float(conf_threshold)))
@@ -783,6 +855,8 @@ class SafetyVisionDetector:
             image_size=frame_size,
             frames_sampled=sampled,
             review_status="pending_review",
+            required_ppe=required_ppe,
+            default_required_ppe=getattr(settings, "AI_DEFAULT_REQUIRED_PPE", "helmet,vest"),
         )
         violation_flag = bool(
             analysis["supported_violation_count"] > 0 or analysis["manual_review_count"] > 0
@@ -805,6 +879,9 @@ class SafetyVisionDetector:
             confidence_threshold_used=threshold,
             frames_sampled=sampled,
             violation_analysis=analysis,
+            image_width=frame_size[0] if frame_size else None,
+            image_height=frame_size[1] if frame_size else None,
+            inference_status="completed_with_detections" if detections else "completed_no_detections",
         )
 
 

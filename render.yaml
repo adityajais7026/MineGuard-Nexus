@@ -32,6 +32,18 @@ services:
         sync: false
       - key: AI_MODEL_PATH
         value: yolov8n.onnx
+      - key: AI_PPE_MODEL_PATH
+        value: ppe-yolo26s.onnx
+      - key: AI_PPE_CLASSES
+        value: Hardhat,Mask,NO-Hardhat,NO-Mask,NO-Safety Vest,Person,Safety Cone,Safety Vest,machinery,vehicle
+      - key: AI_DEFAULT_REQUIRED_PPE
+        value: helmet,vest
+      - key: AI_MODEL_URL
+        value: https://github.com/VoxDroid/ppe-guard/releases/download/v2.0.1/ppe-yolo26s.onnx
+      - key: AI_MODEL_SHA256
+        value: be9cf5411f135710f20ba2eb54deb0266003a7af074b6707ba7b0863eac3fd64
+      - key: AI_MODEL_LICENSE
+        value: AGPL-3.0 (VoxDroid/ppe-guard v2.0.1 / Ultralytics YOLO26s; Dataset CC BY 4.0)
       - key: AI_CONFIDENCE_THRESHOLD
         value: "0.35"
       - key: MAX_UPLOAD_SIZE_MB
