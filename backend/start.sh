@@ -7,6 +7,12 @@ if [ "${RUN_MIGRATIONS_ON_STARTUP:-false}" = "true" ]; then
   alembic -c alembic.ini upgrade head
 fi
 
+# Optional SHA-256 verified ONNX model provisioning for ephemeral cloud disks (e.g., Render).
+if [ -n "${AI_MODEL_URL:-}" ]; then
+  echo "[MineGuard Nexus] Verifying/provisioning AI model weights from AI_MODEL_URL..."
+  python -m app.ai.provision || echo "[MineGuard Nexus] Continuing startup without AI weights; check AI_MODEL_URL/AI_MODEL_SHA256."
+fi
+
 PORT="${PORT:-8000}"
 WORKERS="${WEB_CONCURRENCY:-1}"
 FORWARDED_ALLOW_IPS="${TRUSTED_PROXY_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"

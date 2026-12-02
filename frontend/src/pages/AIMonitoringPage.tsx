@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -8,12 +8,24 @@ import {
   Eye,
   Info,
   Link2,
+  Loader2,
   Search,
   ShieldCheck,
   Upload,
   X,
 } from 'lucide-react';
 import { api, extractErrorMessage, getAccessToken, getApiUrl } from '@/api/client';
+import {
+  AIInferenceStatusBanner,
+  SafetyViolationAnalysisPanel,
+} from '@/components/ai/SafetyViolationAnalysisPanel';
+import {
+  getAnalysisHistoryBadge,
+  suggestEscalationCategory,
+  validateUploadFile,
+  type AIDetectionEvent,
+  type ModelMetadata,
+} from '@/components/ai/aiMonitoringHelpers';
 import { useAuth } from '@/contexts/AuthContext';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { StatusBadge } from '@/components/ui/StatusBadge';
@@ -24,89 +36,10 @@ import {
   type MineLocation,
 } from '@/types';
 
-interface DetectionBox {
-  class_name: string;
-  confidence: number;
-  frame_index?: number;
-  bbox: { x1: number; y1: number; x2: number; y2: number };
-}
-
-interface AIDetectionEvent {
-  id: string;
-  event_code: string;
-  source_type: string;
-  camera_label?: string | null;
-  model_name: string;
-  model_version?: string | null;
-  media_path: string;
-  annotated_media_path?: string | null;
-  mine_id: string;
-  mine_name?: string | null;
-  location_id?: string | null;
-  location_name?: string | null;
-  uploaded_by: string;
-  uploader_name?: string | null;
-  reviewed_by?: string | null;
-  reviewer_name?: string | null;
-  detections: DetectionBox[];
-  detected_classes: string[];
-  violation_flag: boolean;
-  violation_summary?: string | null;
-  max_confidence: number;
-  review_status: string;
-  review_notes?: string | null;
-  detected_at: string;
-  reviewed_at?: string | null;
-  is_demo: boolean;
-  linked_incident_id?: string | null;
-  linked_incident_number?: string | null;
-  linked_incident_status?: string | null;
-  linked_incident_category?: string | null;
-  linked_assignee_name?: string | null;
-}
-
-interface ModelMetadata {
-  model_name: string;
-  model_source: string;
-  inference_runtime: string;
-  license: string;
-  model_available?: boolean;
-  ppe_model_configured: boolean;
-  ppe_detection_capable?: boolean;
-  supported_default_classes: string[];
-  limitations_notice: string;
-  confidence_threshold: number;
-  dedup_window_seconds?: number;
-}
-
 interface AssignableUser {
   id: string;
   full_name: string;
   roles: string[];
-}
-
-function suggestEscalationCategory(detectedClasses: string[], ppeConfigured: boolean): string {
-  const lower = detectedClasses.map((c) => c.toLowerCase());
-  if (lower.some((c) => c.includes('fire') || c.includes('smoke'))) return 'fire_hazard';
-  if (
-    lower.some(
-      (c) =>
-        c.includes('no_helmet') ||
-        c.includes('no-helmet') ||
-        c.includes('no_vest') ||
-        c.includes('no-vest') ||
-        c.includes('no_ppe')
-    )
-  ) {
-    return 'ppe_violation';
-  }
-  if (ppeConfigured && lower.some((c) => c.includes('helmet') || c.includes('vest'))) {
-    return 'ppe_violation';
-  }
-  if (lower.some((c) => ['truck', 'car', 'bus', 'train', 'motorcycle'].includes(c))) {
-    return 'equipment_hazard';
-  }
-  return 'unsafe_working_conditions';
 }
 
 function AuthenticatedImage({ mediaPath, alt }: { mediaPath: string; alt: string }) {
@@ -176,11 +109,18 @@ export function AIMonitoringPage() {
   const canConfigureMines = hasPermission('admin:mines');
 
   // Upload form state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [mineId, setMineId] = useState(user?.mine_id || '');
   const [locationId, setLocationId] = useState('');
   const [cameraLabel, setCameraLabel] = useState('CAM-PORTAL-01');
   const [confThreshold, setConfThreshold] = useState('0.35');
+  const [lastAnalyzeResult, setLastAnalyzeResult] = useState<{
+    event: AIDetectionEvent;
+    deduplicated?: boolean;
+    dedup_notice?: string;
+  } | null>(null);
+  const [analyzeError, setAnalyzeError] = useState<string | null>(null);
 
   // Filter state
   const [search, setSearch] = useState('');
@@ -268,9 +208,16 @@ export function AIMonitoringPage() {
     setReviewNotes(ev.review_notes || '');
     setIncidentTitle('');
     setIncidentCategory(
-      suggestEscalationCategory(ev.detected_classes, Boolean(modelInfo?.ppe_model_configured))
+      suggestEscalationCategory(
+        ev.detected_classes,
+        Boolean(modelInfo?.ppe_model_configured),
+        ev.violation_analysis
+      )
     );
-    setIncidentSeverity(ev.violation_flag ? 'high' : 'medium');
+    const highestFindingSeverity = ev.violation_analysis?.findings?.find(
+      (f) => f.finding_type === 'supported_violation' && f.severity !== 'needs_review'
+    )?.severity;
+    setIncidentSeverity(highestFindingSeverity || (ev.violation_flag ? 'high' : 'medium'));
     setAssignedTo('');
     setCreateIncident(!ev.linked_incident_id);
   };
@@ -278,12 +225,18 @@ export function AIMonitoringPage() {
   // Mutations
   const analyzeMut = useMutation({
     mutationFn: async () => {
+      const maxSizeMb = modelInfo?.max_upload_size_mb ?? 25;
+      const fileErr = validateUploadFile(file, maxSizeMb);
+      if (fileErr) throw new Error(fileErr);
       if (!file) throw new Error('Select an image or video file to analyze.');
       if (!resolvedUploadMine) throw new Error('Configure and select a mine site first.');
       const parsedConf = Number(confThreshold);
       if (Number.isNaN(parsedConf) || parsedConf < 0.1 || parsedConf > 0.95) {
         throw new Error('Confidence threshold must be between 0.10 and 0.95.');
       }
+      setAnalyzeError(null);
+      setError(null);
+      setNotice(null);
       const fd = new FormData();
       fd.append('file', file);
       fd.append('mine_id', resolvedUploadMine);
@@ -302,23 +255,35 @@ export function AIMonitoringPage() {
     },
     onSuccess: (res) => {
       setFile(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+      setAnalyzeError(null);
+      setLastAnalyzeResult(res);
       selectEventForInspection(res.event);
       if (res.deduplicated) {
         flashSuccess(
           res.dedup_notice ||
             `Deduplicated upload — showing existing detection event ${res.event.event_code}.`
         );
+      } else if (res.event.detections.length === 0) {
+        flashSuccess(
+          `Inference complete (${res.event.event_code}): No monitored classes detected above cutoff.`
+        );
       } else {
         flashSuccess(
-          `Inference complete (${res.event.event_code}): ${res.event.detections.length} detection(s) logged for officer review.`
+          `Inference complete (${res.event.event_code}): ${res.event.detections.length} detection(s) analyzed and logged for officer review.`
         );
       }
       void qc.invalidateQueries({ queryKey: ['ai-events'] });
       void qc.invalidateQueries({ queryKey: ['dashboard-overview'] });
     },
     onError: (err) => {
+      const msg = extractErrorMessage(err);
       setNotice(null);
-      setError(extractErrorMessage(err));
+      setLastAnalyzeResult(null);
+      setAnalyzeError(msg);
+      setError(msg);
     },
   });
 
@@ -398,19 +363,23 @@ export function AIMonitoringPage() {
                 </span>
                 {modelInfo.model_available === false && (
                   <span className="rounded border border-red-300 bg-status-critical-bg px-2 py-0.5 text-[11px] font-semibold text-status-critical">
-                    Model Weights Not Provisioned
+                    {modelInfo.model_status === 'incompatible'
+                      ? 'Model Compatibility Error'
+                      : modelInfo.model_status === 'runtime_unavailable'
+                        ? 'Model Runtime Unavailable'
+                        : 'Model Weights Not Provisioned'}
                   </span>
                 )}
-                {modelInfo.ppe_model_configured ? (
+                {modelInfo.ppe_detection_capable ? (
                   <span className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-status-compliant-bg px-2 py-0.5 text-[11px] font-semibold text-status-compliant">
                     <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                    Pretrained PPE Weights Configured
+                    PPE Detection Model Ready
                   </span>
-                ) : (
+                ) : modelInfo.model_available ? (
                   <span className="rounded border border-amber-300 bg-status-warning-bg px-2 py-0.5 text-[11px] font-semibold text-status-warning">
                     COCO Baseline Active — Human PPE Verification Required
                   </span>
-                )}
+                ) : null}
               </div>
               <p>{modelInfo.limitations_notice}</p>
               <div>
@@ -522,6 +491,7 @@ export function AIMonitoringPage() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
+              if (analyzeMut.isPending) return;
               analyzeMut.mutate();
             }}
             className="mt-4 grid grid-cols-1 items-end gap-4 sm:grid-cols-2 lg:grid-cols-5"
@@ -579,6 +549,7 @@ export function AIMonitoringPage() {
               </label>
               <input
                 id="ai-cam"
+                maxLength={120}
                 value={cameraLabel}
                 onChange={(e) => setCameraLabel(e.target.value)}
                 placeholder="CAM-SEAM-01"
@@ -607,25 +578,73 @@ export function AIMonitoringPage() {
                 Media File (JPG/PNG/MP4) <span className="text-status-critical">*</span>
               </label>
               <input
+                ref={fileInputRef}
                 id="ai-file"
                 type="file"
-                accept="image/jpeg,image/png,image/webp,video/mp4,video/webm"
-                onChange={(e) => setFile(e.target.files?.[0] || null)}
+                accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime"
+                disabled={analyzeMut.isPending}
+                onChange={(e) => {
+                  const chosen = e.target.files?.[0] || null;
+                  setFile(chosen);
+                  setAnalyzeError(null);
+                  if (chosen) {
+                    const validationErr = validateUploadFile(
+                      chosen,
+                      modelInfo?.max_upload_size_mb ?? 25
+                    );
+                    if (validationErr) {
+                      setAnalyzeError(validationErr);
+                    }
+                  }
+                }}
                 className="gov-input py-1.5 text-xs"
               />
             </div>
 
-            <div className="flex justify-end sm:col-span-2 lg:col-span-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2 lg:col-span-5">
+              <span className="text-[11px] text-slate-500">
+                Max upload size: {modelInfo?.max_upload_size_mb ?? 25} MB · Supported: JPG, PNG, WebP, MP4, WebM
+              </span>
               <button
                 type="submit"
-                disabled={!file || analyzeMut.isPending || mines.length === 0}
+                disabled={
+                  !file ||
+                  analyzeMut.isPending ||
+                  mines.length === 0 ||
+                  modelInfo?.model_available === false
+                }
+                aria-busy={analyzeMut.isPending}
                 className="gov-btn-primary"
               >
-                <Upload className="h-4 w-4" aria-hidden="true" />
-                {analyzeMut.isPending ? 'Running YOLOv8 Inference...' : 'Run AI Safety Inference'}
+                {analyzeMut.isPending ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <span>Running AI Safety Inference...</span>
+                  </>
+                ) : modelInfo?.model_available === false ? (
+                  <>
+                    <AlertCircle className="h-4 w-4" aria-hidden="true" />
+                    <span>Model Unavailable</span>
+                  </>
+                ) : (
+                  <>
+                    <Upload className="h-4 w-4" aria-hidden="true" />
+                    <span>Run AI Safety Inference</span>
+                  </>
+                )}
               </button>
             </div>
           </form>
+
+          <div className="mt-4">
+            <AIInferenceStatusBanner
+              modelInfo={modelInfo}
+              isPending={analyzeMut.isPending}
+              error={analyzeError}
+              lastResult={lastAnalyzeResult}
+              onDismissError={() => setAnalyzeError(null)}
+            />
+          </div>
         </section>
       )}
 
@@ -771,17 +790,18 @@ export function AIMonitoringPage() {
               )}
             </div>
 
-            {/* Detections Table & Human Officer Review */}
+            {/* Safety Violation Analysis, Detections Table & Human Officer Review */}
             <div className="space-y-4 lg:col-span-6">
+              <SafetyViolationAnalysisPanel
+                analysis={selectedEvent.violation_analysis}
+                detectionsCount={selectedEvent.detections.length}
+                sourceType={selectedEvent.source_type}
+              />
+
               <div>
                 <h3 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-700">
-                  Detected Objects ({selectedEvent.detections.length})
+                  Raw Detected Objects ({selectedEvent.detections.length})
                 </h3>
-                {selectedEvent.violation_summary && (
-                  <p className="mb-2 rounded border border-amber-300 bg-status-warning-bg p-2.5 text-xs text-status-warning">
-                    {selectedEvent.violation_summary}
-                  </p>
-                )}
                 <div className="max-h-44 overflow-y-auto rounded border border-surface-border">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-navy-50 text-slate-700">
@@ -1062,6 +1082,7 @@ export function AIMonitoringPage() {
               <th className="px-3.5 py-2.5">Event ID</th>
               <th className="px-3.5 py-2.5">Source / Mine & Zone</th>
               <th className="px-3.5 py-2.5">Detected Classes</th>
+              <th className="px-3.5 py-2.5">Violation Analysis</th>
               <th className="px-3.5 py-2.5">Max Conf.</th>
               <th className="px-3.5 py-2.5">Review Status</th>
               <th className="px-3.5 py-2.5">Linked Incident</th>
@@ -1072,26 +1093,28 @@ export function AIMonitoringPage() {
           <tbody className="divide-y divide-surface-border">
             {isLoading ? (
               <tr>
-                <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
+                <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
                   Loading detection history...
                 </td>
               </tr>
             ) : isError ? (
               <tr>
-                <td colSpan={8} className="px-4 py-8 text-center text-status-critical">
+                <td colSpan={9} className="px-4 py-8 text-center text-status-critical">
                   Failed to load AI events: {extractErrorMessage(queryError)}
                 </td>
               </tr>
             ) : !events.length ? (
               <tr>
-                <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
+                <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
                   {hasActiveFilters
                     ? 'No AI detection events match the active filters.'
                     : 'No AI detections recorded yet. Upload an image or video above.'}
                 </td>
               </tr>
             ) : (
-              events.map((ev) => (
+              events.map((ev) => {
+                const analysisBadge = getAnalysisHistoryBadge(ev.violation_analysis);
+                return (
                 <tr
                   key={ev.id}
                   className={
@@ -1122,6 +1145,13 @@ export function AIMonitoringPage() {
                   <td className="px-3.5 py-2.5 align-top text-slate-700">
                     {ev.detected_classes.length ? ev.detected_classes.join(', ') : 'None'}
                   </td>
+                  <td className="px-3.5 py-2.5 align-top">
+                    <span
+                      className={`inline-block rounded border px-2 py-0.5 text-[11px] font-semibold ${analysisBadge.classes}`}
+                    >
+                      {analysisBadge.label}
+                    </span>
+                  </td>
                   <td className="px-3.5 py-2.5 align-top tabular-nums">
                     {(ev.max_confidence * 100).toFixed(1)}%
                   </td>
@@ -1151,7 +1181,8 @@ export function AIMonitoringPage() {
                     </button>
                   </td>
                 </tr>
-              ))
+                );
+              })
             )}
           </tbody>
         </table>

@@ -7,7 +7,16 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.ai.detector import infer_incident_category_from_detections, safety_detector
+from app.ai.detector import (
+    COCO_MONITORED_CLASSES,
+    ModelIncompatibleError,
+    ModelNotProvisionedError,
+    ModelRuntimeUnavailableError,
+    UnsupportedMediaError,
+    infer_incident_category_from_detections,
+    safety_detector,
+)
+from app.ai.violation_analyzer import analyze_safety_violations, sync_analysis_review_status
 from app.api.deps import CurrentUserContext, ensure_demo_target_user, require_permissions
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -36,6 +45,46 @@ def _load_linked_incidents_map(db: Session, event_ids: list[uuid.UUID]) -> dict[
     return mapping
 
 
+def _pack_detections_payload(detections: list[dict], analysis: dict) -> dict:
+    """Persist both raw detections and grounded violation analysis in the existing JSON column."""
+    return {
+        "schema_version": "2.0",
+        "detections": detections,
+        "violation_analysis": analysis,
+    }
+
+
+def _extract_detections(ev: AIDetectionEvent) -> list[dict]:
+    raw = ev.detections_json
+    if isinstance(raw, dict):
+        items = raw.get("detections")
+        return list(items) if isinstance(items, list) else []
+    if isinstance(raw, list):
+        return raw
+    return []
+
+
+def _resolve_violation_analysis(ev: AIDetectionEvent) -> dict:
+    raw = ev.detections_json
+    if isinstance(raw, dict):
+        persisted = raw.get("violation_analysis")
+        if isinstance(persisted, dict) and persisted.get("schema_version"):
+            return sync_analysis_review_status(persisted, ev.review_status)
+
+    # Backwards-compatible grounded reconstruction for legacy list-formatted historical/demo records
+    inferred_classes = sorted(set(COCO_MONITORED_CLASSES) | set(ev.detected_classes or []))
+    reconstructed = analyze_safety_violations(
+        _extract_detections(ev),
+        supported_classes=inferred_classes,
+        model_name=ev.model_name,
+        conf_threshold=get_settings().AI_CONFIDENCE_THRESHOLD,
+        frames_sampled=1,
+        review_status=ev.review_status,
+    )
+    reconstructed["reconstructed_from_legacy_record"] = True
+    return sync_analysis_review_status(reconstructed, ev.review_status)
+
+
 def _serialize_event(ev: AIDetectionEvent, linked_inc: Optional[Incident] = None) -> dict:
     return {
         "id": str(ev.id),
@@ -54,10 +103,11 @@ def _serialize_event(ev: AIDetectionEvent, linked_inc: Optional[Incident] = None
         "uploader_name": ev.uploader.full_name if ev.uploader else None,
         "reviewed_by": str(ev.reviewed_by) if ev.reviewed_by else None,
         "reviewer_name": ev.reviewer.full_name if ev.reviewer else None,
-        "detections": ev.detections_json,
+        "detections": _extract_detections(ev),
         "detected_classes": ev.detected_classes,
         "violation_flag": ev.violation_flag,
         "violation_summary": ev.violation_summary,
+        "violation_analysis": _resolve_violation_analysis(ev),
         "max_confidence": ev.max_confidence,
         "review_status": ev.review_status,
         "review_notes": ev.review_notes,
@@ -237,6 +287,11 @@ async def analyze_safety_media(
         )
 
     cleaned_camera = camera_label.strip() if camera_label else None
+    if cleaned_camera and len(cleaned_camera) > 120:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="camera_label must be 120 characters or fewer.",
+        )
     stored = await storage_service.save_upload(
         file,
         category="ai_uploads",
@@ -276,7 +331,7 @@ async def analyze_safety_media(
             if is_video
             else safety_detector.analyze_image(stored.absolute_path, conf_threshold=confidence_threshold)
         )
-    except FileNotFoundError as exc:
+    except (ModelNotProvisionedError, FileNotFoundError) as exc:
         try:
             stored.absolute_path.unlink(missing_ok=True)
         except OSError:
@@ -285,10 +340,11 @@ async def analyze_safety_media(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
                 "AI model weights are not provisioned on this server. "
-                "Provide a licensed ONNX model in backend/weights/ or configure AI_MODEL_PATH."
+                "Provide a licensed ONNX model in backend/weights/, configure AI_MODEL_PATH, "
+                "or set AI_MODEL_URL + AI_MODEL_SHA256."
             ),
         ) from exc
-    except ImportError as exc:
+    except (ModelRuntimeUnavailableError, ImportError) as exc:
         try:
             stored.absolute_path.unlink(missing_ok=True)
         except OSError:
@@ -297,8 +353,26 @@ async def analyze_safety_media(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
                 "PyTorch (.pt) inference requires the optional 'ultralytics' package. "
-                "Use an ONNX (.onnx) model with OpenCV DNN or install ultralytics."
+                "Export the model to ONNX (.onnx) for OpenCV DNN inference or install ultralytics."
             ),
+        ) from exc
+    except ModelIncompatibleError as exc:
+        try:
+            stored.absolute_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Configured AI model is incompatible or failed to load: {exc}",
+        ) from exc
+    except (UnsupportedMediaError, ValueError) as exc:
+        try:
+            stored.absolute_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
         ) from exc
     except Exception as exc:
         try:
@@ -309,6 +383,15 @@ async def analyze_safety_media(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"AI inference failed: {exc}",
         ) from exc
+
+    resolved_analysis = result.violation_analysis or analyze_safety_violations(
+        result.detections,
+        supported_classes=result.supported_classes,
+        model_name=result.model_name,
+        conf_threshold=result.confidence_threshold_used,
+        frames_sampled=result.frames_sampled,
+        review_status="pending_review",
+    )
 
     code = f"AI-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:5].upper()}"
     event = AIDetectionEvent(
@@ -322,7 +405,7 @@ async def analyze_safety_media(
         mine_id=mine_id,
         location_id=location_id,
         uploaded_by=ctx.user.id,
-        detections_json=result.detections,
+        detections_json=_pack_detections_payload(result.detections, resolved_analysis),
         detected_classes=result.detected_classes,
         violation_flag=result.violation_flag,
         violation_summary=result.violation_summary,
@@ -418,6 +501,11 @@ async def review_detection_event(
     event.review_notes = payload.review_notes.strip() if payload.review_notes else None
     event.reviewed_by = ctx.user.id
     event.reviewed_at = datetime.now(timezone.utc)
+    if isinstance(event.detections_json, dict) and isinstance(event.detections_json.get("violation_analysis"), dict):
+        synced_analysis = sync_analysis_review_status(
+            event.detections_json["violation_analysis"], payload.review_status
+        )
+        event.detections_json = _pack_detections_payload(_extract_detections(event), synced_analysis)
 
     existing_inc = db.scalar(
         select(Incident)
@@ -431,9 +519,19 @@ async def review_detection_event(
 
     if payload.review_status == "confirmed_violation" and payload.create_incident and existing_inc is None:
         meta = safety_detector.get_model_metadata()
-        resolved_category = payload.incident_category or infer_incident_category_from_detections(
-            event.detected_classes,
-            ppe_model_configured=bool(meta.get("ppe_model_configured")),
+        analysis_category = None
+        persisted_analysis = _resolve_violation_analysis(event)
+        for finding in persisted_analysis.get("findings") or []:
+            if finding.get("finding_type") == "supported_violation" and finding.get("incident_category"):
+                analysis_category = str(finding["incident_category"])
+                break
+        resolved_category = (
+            payload.incident_category
+            or analysis_category
+            or infer_incident_category_from_detections(
+                event.detected_classes,
+                ppe_model_configured=bool(meta.get("ppe_model_configured")),
+            )
         )
         inc_num = f"INC-AI-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
         inc_status = "assigned" if assignee is not None else "under_review"

@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     AI_MODEL_PATH: str = "yolov8n.onnx"
     AI_PPE_MODEL_PATH: str = ""
     AI_PPE_CLASSES: str = ""
+    AI_MODEL_URL: str = ""
+    AI_MODEL_SHA256: str = ""
+    AI_MODEL_LICENSE: str = ""
     AI_CONFIDENCE_THRESHOLD: float = 0.35
     AI_DEDUP_WINDOW_SECONDS: int = 300
 

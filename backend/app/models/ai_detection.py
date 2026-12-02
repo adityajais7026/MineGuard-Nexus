@@ -44,7 +44,7 @@ class AIDetectionEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=True,
     )
 
-    detections_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    detections_json: Mapped[Any] = mapped_column(JSON, default=list, nullable=False)
     detected_classes: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     violation_flag: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
     violation_summary: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
